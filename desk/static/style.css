@@ -37,7 +37,6 @@ button:disabled { opacity: .43; cursor: default; }
 
 .dashboard { display: grid; min-height: 100dvh; grid-template-columns: 235px 1fr; }
 .sidebar { display: flex; flex-direction: column; align-items: stretch; gap: 24px; background: var(--ink); color: #fff; padding: 28px 20px; }
-.sidebar-current { color: #edf2ff; background: #ffffff19; border-radius: 9px; padding: 12px; font-size: .94rem; font-weight: 600; }
 .sidebar-exit { color: #fff; border-color: #ffffff35; background: transparent; text-align: left; margin-top: auto; }
 .sidebar-exit:hover:not(:disabled) { background: #ffffff20; }
 .library { padding: clamp(22px, 5vw, 70px); width: min(100%, 1380px); margin-inline: auto; }
@@ -72,6 +71,7 @@ textarea { resize: vertical; }
 .board-heading { display: flex; align-items: center; gap: 3px; flex: 1; min-width: 0; }
 .board-heading h1 { font-size: clamp(1rem, 2.6vw, 1.3rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .board-heading button { padding: 4px 8px; }
+.participants { flex: none; padding: 4px 8px; border-radius: 6px; background: var(--tint); color: var(--ink); font-size: .875rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .header-actions { display: flex; align-items: center; gap: 7px; flex: none; }
 .status { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: .875rem; white-space: nowrap; }
 .status::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #bb7611; }
@@ -171,11 +171,42 @@ dialog form, .invite-panel { display: grid; gap: 12px; }
 @media (max-width: 760px) {
   .dashboard { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .sidebar { flex-direction: row; align-items: center; justify-content: space-between; padding: 13px 18px; }
-  .sidebar-current { display: none; }
   .sidebar-exit { margin-top: 0; min-height: 36px; }
   .board-header { padding: 8px 10px; flex-wrap: wrap; gap: 6px 8px; }
   .board-back { font-size: .8rem; }
   .tool-tray { width: min(210px, calc(100% - 16px)); top: 8px; left: 8px; padding: 6px; }
   .tool-tray[data-side="right"] { left: auto; right: 8px; }
   .tool-row button { font-size: .78rem; padding: 4px 5px; min-height: 34px; }
+}
+
+.school-nav { display: flex; flex-direction: column; gap: 5px; }
+.school-nav a { color: #edf2ff; border-radius: 9px; padding: 10px 12px; font-size: .94rem; text-decoration: none; font-weight: 600; }
+.school-nav a:hover, .school-nav a[aria-current="page"] { background: #ffffff19; }
+.account-switch { font-size: .9rem; color: var(--blue); }
+.school-list { display: grid; gap: 9px; }
+.school-entry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.school-entry > div { min-width: 0; flex: 1; }
+.school-entry p, .school-entry time, .school-entry small { overflow-wrap: anywhere; }
+.school-entry time, .school-entry small { display: block; color: var(--muted); font-size: .88rem; }
+.school-entry p { white-space: pre-wrap; color: var(--ink); }
+.school-entry a { font-weight: 600; color: var(--blue); }
+.school-form, .school-panel { display: grid; gap: 10px; }
+.school-form select { min-width: 0; width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: #fff; }
+.school-form > button { justify-self: start; }
+.school-panel { background: #fff; padding: clamp(16px, 2.5vw, 23px); border: 1px solid var(--line); border-radius: 14px; align-content: start; }
+.portal { display: grid; align-content: start; gap: 20px; }
+.portal .library-header { margin-bottom: 0; }
+.portal-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; }
+.board-card-wrap .card-info { padding-right: 86px; }
+.card-notes { position: absolute; top: 109px; right: 8px; z-index: 1; padding-inline: 8px; }
+#notes-dialog, #homework-dialog { width: min(calc(100% - 24px), 580px); }
+#homework-assignee { color: var(--muted); }
+@media (max-width: 1120px) {
+  .board-header { flex-wrap: wrap; gap: 6px 10px; padding: 8px 12px; }
+  .header-actions { flex: 0 1 auto; flex-wrap: wrap; }
+}
+@media (max-width: 760px) {
+  .sidebar:has(.school-nav) { flex-wrap: wrap; gap: 8px 14px; }
+  .school-nav { flex-direction: row; order: 2; width: 100%; }
+  .portal-grid { grid-template-columns: 1fr; }
 }

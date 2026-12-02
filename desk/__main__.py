@@ -3,10 +3,12 @@ import getpass
 import os
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
 
+from .sms import SmsRu, send_reminders
 from .store import Store
 from .web import create_app
 
@@ -47,10 +49,27 @@ def main():
     save = commands.add_parser("backup")
     save.add_argument("target")
     commands.add_parser("password")
+    reminders = commands.add_parser("reminders", help="Отправить SMS о ближайших сроках сдачи")
+    reminders.add_argument("--loop", action="store_true")
     args = parser.parse_args()
     path = os.environ.get("DESK_DB", "data/desk.sqlite3")
     if args.command == "backup":
         print(backup(path, args.target))
+    elif args.command == "reminders":
+        provider = SmsRu.configured()
+        if provider is None:
+            parser.error("Для отправки напоминаний задайте DESK_SMS_API_ID.")
+        store = Store(path)
+        try:
+            while True:
+                count = send_reminders(store, provider)
+                if count or not args.loop:
+                    print(f"Принято SMS-провайдером: {count}", flush=True)
+                if not args.loop:
+                    break
+                time.sleep(60)
+        except KeyboardInterrupt:
+            pass
     elif args.command == "password":
         password = getpass.getpass("Новый пароль: ")
         if password != getpass.getpass("Повторите пароль: "):

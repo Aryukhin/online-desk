@@ -5,8 +5,10 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 from wsgiref.simple_server import WSGIRequestHandler, make_server
@@ -28,8 +30,8 @@ class QuietHandler(WSGIRequestHandler):
 
 
 @contextmanager
-def serve(path, password=None):
-    with make_server("127.0.0.1", 0, App(Store(path, password)), TestServer, QuietHandler) as server:
+def serve(path, password=None, send_sms=None):
+    with make_server("127.0.0.1", 0, App(Store(path, password), send_sms=send_sms), TestServer, QuietHandler) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -44,14 +46,18 @@ def identity():
 
 
 class Client:
-    def __init__(self, base, token=None):
+    def __init__(self, base, token=None, role=None):
         self.base = base
         self.token = token
+        self.role = role
         self.actor = identity()
+        self.connection = identity()
         self.http = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
     def call(self, path, payload=None):
-        headers = {"X-Desk-Client": self.actor}
+        headers = {"X-Desk-Client": self.actor, "X-Desk-Connection": self.connection}
+        if self.role:
+            headers["X-Desk-Role"] = self.role
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         data = None
@@ -143,6 +149,40 @@ class DeskTests(unittest.TestCase):
         self.assert_http(403, lambda: self.sync(self.guest))
         self.assert_http(403, lambda: self.op(put(stroke()), self.guest))
         self.assertEqual(self.sync(Client(self.base, new))["objects"], [])
+
+    def test_participants_track_tabs_and_notify_waiting_clients(self):
+        initial = self.sync()
+        self.assertEqual(initial["participants"], 1)
+        delta = self.path + "/sync?after=" + str(initial["cursor"]) + "&live=" + initial["live"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(self.teacher.call, delta)
+            self.assertEqual(self.sync(self.guest)["participants"], 2)
+            joined = waiting.result(timeout=2)
+        self.assertEqual(joined["participants"], 2)
+
+        duplicate = Client(self.base, self.token)
+        duplicate.actor = self.guest.actor
+        self.assertEqual(self.sync(duplicate)["participants"], 3)
+        self.assertEqual(self.sync(self.guest)["participants"], 3)
+
+        other_board = self.teacher.call("/api/boards", {"title": "Другая доска"})["id"]
+        self.assertEqual(self.teacher.call("/api/boards/" + other_board + "/sync")["participants"], 1)
+
+        leave = {"client": self.guest.actor, "connection": self.guest.connection, "role": "guest", "invite": self.token}
+        self.guest.call(self.path + "/leave", leave)
+        self.guest.call(self.path + "/leave", leave)
+        self.assertEqual(self.sync(self.guest)["participants"], 2)
+        self.assertEqual(self.sync()["participants"], 2)
+        self.teacher.call(self.path + "/invite", {})
+        self.assertEqual(self.sync()["participants"], 1)
+
+    def test_participants_expire_without_a_heartbeat(self):
+        with patch("desk.web.PARTICIPANT_WINDOW", 0.3):
+            self.assertEqual(self.sync(self.guest)["participants"], 2)
+        initial = self.sync()
+        delta = self.path + "/sync?after=" + str(initial["cursor"]) + "&live=" + initial["live"]
+        self.assertEqual(self.teacher.call(delta)["participants"], 1)
+        self.assertEqual(self.sync(self.guest)["participants"], 2)
 
     def test_preview_is_transient(self):
         write = put(stroke())

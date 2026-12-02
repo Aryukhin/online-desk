@@ -13,10 +13,13 @@
   <main id="dashboard" class="dashboard" hidden>
     <aside class="sidebar">
       <a class="brand" href="/"><span class="monogram" aria-hidden="true">∿</span> Онлайн-доска</a>
-      <span class="sidebar-current">Мои доски</span>
+      <nav class="school-nav" aria-label="Кабинет преподавателя">
+        <a id="nav-boards" href="/">Мои доски</a>
+        <a id="nav-students" href="/students">Ученики</a>
+      </nav>
       <button id="logout" class="sidebar-exit" type="button">Выйти</button>
     </aside>
-    <section class="library" aria-labelledby="library-title">
+    <section id="board-library" class="library" aria-labelledby="library-title">
       <div class="library-header">
         <h1 id="library-title">Мои доски</h1>
         <button id="new-board" class="primary" type="button"><span aria-hidden="true">＋</span> Новая доска</button>
@@ -30,6 +33,52 @@
         <button id="empty-create" class="primary" type="button">Создать доску</button>
       </div>
     </section>
+    <section id="student-roster" class="library" aria-labelledby="roster-title" hidden>
+      <div class="library-header">
+        <h1 id="roster-title">Ученики</h1>
+        <button id="new-student" class="primary" type="button">Добавить ученика</button>
+      </div>
+      <p id="roster-error" role="alert" class="error" hidden></p>
+      <p id="roster-empty" hidden>Добавьте ученика, чтобы выдать ему доступ к доскам.</p>
+      <div id="roster-list" class="school-list"></div>
+    </section>
+  </main>
+
+  <main id="student-portal" class="dashboard" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="/student"><span class="monogram" aria-hidden="true">∿</span> Онлайн-доска</a>
+      <button id="student-logout" class="sidebar-exit" type="button">Выйти</button>
+    </aside>
+    <section class="library portal">
+      <header class="library-header"><h1 id="portal-name">Кабинет ученика</h1></header>
+      <div class="portal-grid">
+        <section class="school-panel" aria-labelledby="portal-homework-title">
+          <h2 id="portal-homework-title">Домашние задания</h2>
+          <div id="portal-homework" class="school-list"></div>
+        </section>
+        <section class="school-panel" aria-labelledby="portal-phone-title">
+          <h2 id="portal-phone-title">SMS о домашнем задании</h2>
+          <p>Логин для входа <strong id="portal-username"></strong></p>
+          <p id="phone-status" role="status"></p>
+          <form id="phone-start" class="school-form" hidden>
+            <label for="phone-number">Номер телефона с кодом страны</label>
+            <input id="phone-number" type="tel" autocomplete="tel" placeholder="+79991234567" maxlength="35" required>
+            <button type="submit">Получить код</button>
+          </form>
+          <form id="phone-confirm" class="school-form" hidden>
+            <label for="phone-code">Код из SMS</label>
+            <input id="phone-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+            <button type="submit" class="primary">Подтвердить номер</button>
+          </form>
+          <button id="phone-remove" type="button" class="quiet" hidden>Отключить SMS</button>
+          <p id="portal-error" role="alert" class="error" hidden></p>
+        </section>
+      </div>
+      <section class="school-panel" aria-labelledby="portal-boards-title">
+        <h2 id="portal-boards-title">Мои уроки</h2>
+        <div id="portal-boards" class="school-list"></div>
+      </section>
+    </section>
   </main>
 
   <main id="entrance" class="entrance">
@@ -42,6 +91,21 @@
         <input id="password" type="password" name="password" autocomplete="current-password" maxlength="256" required>
         <button class="primary" type="submit">Войти</button>
       </form>
+      <form id="student-login" hidden>
+        <label for="student-login-name">Логин ученика</label>
+        <input id="student-login-name" autocomplete="username" required maxlength="40">
+        <label for="student-login-password">Пароль ученика</label>
+        <input id="student-login-password" type="password" autocomplete="current-password" maxlength="256" required>
+        <button class="primary" type="submit">Войти</button>
+      </form>
+      <form id="student-register" hidden>
+        <label for="student-new-password">Новый пароль</label>
+        <input id="student-new-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+        <label for="student-confirm-password">Повторите пароль</label>
+        <input id="student-confirm-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+        <button class="primary" type="submit">Активировать аккаунт</button>
+      </form>
+      <a id="login-switch" class="account-switch" href="/student" hidden>Вход для ученика</a>
       <button id="retry" type="button" hidden>Повторить</button>
       <p id="login-error" class="error" role="alert" hidden></p>
     </section>
@@ -56,7 +120,11 @@
         <button id="rename" class="small quiet" type="button" title="Переименовать" aria-label="Переименовать доску">✎</button>
       </div>
       <div id="status" class="status" role="status" data-state="working">Подключение…</div>
+      <span id="participants" class="participants" role="status" hidden></span>
       <div class="header-actions">
+        <button id="board-notes" type="button" class="small" hidden>Заметки</button>
+        <button id="board-assignment" type="button" class="small" hidden>Ученик</button>
+        <button id="board-homework" type="button" class="small" hidden>Домашнее задание</button>
         <button id="follow-me" type="button" class="small" title="Показать ученику мой текущий экран" hidden>◎ Позвать</button>
         <button id="export-btn" type="button" class="small" title="Сохранить доску в PNG или PDF">⤓ Экспорт</button>
         <button id="share" type="button" class="primary small">Ссылка ученику</button>
@@ -205,5 +273,81 @@
   </dialog>
 
   <img id="print-sheet" class="print-sheet" alt="">
+  <dialog id="student-editor" aria-labelledby="student-editor-title">
+    <form id="student-create-form" class="school-form">
+      <h2 id="student-editor-title">Новый ученик</h2>
+      <label for="student-name">Имя ученика</label>
+      <input id="student-name" required maxlength="100">
+      <label for="student-username">Логин</label>
+      <input id="student-username" required maxlength="40" autocapitalize="off" spellcheck="false" aria-describedby="student-login-help">
+      <p id="student-login-help">От 3 до 40 символов. Используйте латинские буквы и цифры.</p>
+      <p id="student-create-error" role="alert" class="error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" data-close="student-editor">Отмена</button>
+        <button type="submit" class="primary">Добавить</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="enrollment-dialog" aria-labelledby="enrollment-title">
+    <div class="school-form">
+      <h2 id="enrollment-title">Ссылка для регистрации</h2>
+      <p id="enrollment-note"></p>
+      <label for="enrollment-url">Одноразовая ссылка</label>
+      <input id="enrollment-url" type="url" readonly>
+      <p id="enrollment-feedback" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" data-close="enrollment-dialog">Закрыть</button>
+        <button type="button" id="enrollment-copy" class="primary">Копировать</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="assignment-dialog" aria-labelledby="assignment-title">
+    <form id="assignment-form" class="school-form">
+      <h2 id="assignment-title">Ученик на доске</h2>
+      <p>Назначенный ученик увидит эту доску в своём кабинете. Гостевая ссылка действует отдельно.</p>
+      <label for="assignment-student">Выберите ученика</label>
+      <select id="assignment-student"></select>
+      <a href="/students">Управление учениками</a>
+      <p id="assignment-error" role="alert" class="error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" data-close="assignment-dialog">Закрыть</button>
+        <button type="submit" class="primary">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="notes-dialog" aria-labelledby="notes-title">
+    <form id="notes-form" class="school-form">
+      <h2 id="notes-title">Заметки преподавателя</h2>
+      <p id="notes-board"></p>
+      <label for="notes-text">Что повторить, где остановились</label>
+      <textarea id="notes-text" rows="8" maxlength="12000"></textarea>
+      <p id="notes-error" role="alert" class="error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" data-close="notes-dialog">Закрыть</button>
+        <button type="submit" class="primary">Сохранить заметку</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="homework-dialog" aria-labelledby="homework-title">
+    <div class="school-form">
+      <h2 id="homework-title">Домашнее задание</h2>
+      <p id="homework-assignee" hidden></p>
+      <div id="homework-list" class="school-list"></div>
+      <button id="homework-new" type="button" hidden>Новое задание</button>
+      <form id="homework-form" class="school-form" hidden>
+        <label for="homework-text">Что сделать</label>
+        <textarea id="homework-text" rows="4" maxlength="4000" required></textarea>
+        <label for="homework-due">Срок сдачи по местному времени</label>
+        <input id="homework-due" type="datetime-local" required>
+        <button type="submit" class="primary">Сохранить задание</button>
+      </form>
+      <p id="homework-error" role="alert" class="error" hidden></p>
+      <div class="dialog-actions"><button type="button" data-close="homework-dialog">Закрыть</button></div>
+    </div>
+  </dialog>
 </body>
 </html>

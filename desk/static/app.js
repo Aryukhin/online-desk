@@ -1,4 +1,5 @@
 import { BoardCanvas, uid } from "./canvas.js";
+import { setupSchool } from "./school.js";
 import * as storage from "./storage.js";
 
 const el = (id) => document.getElementById(id);
@@ -16,6 +17,8 @@ const GRIDS = [
   ["blank", "▢ Чистый"],
 ];
 const path = location.pathname.split("/");
+const participantPlural = new Intl.PluralRules("ru");
+const participantLabels = { one: "участник", few: "участника", many: "участников" };
 let editorAction;
 let noticeTimer;
 
@@ -52,11 +55,18 @@ async function api(url, payload, headers = {}) {
 
 function entrance(title, note, login = false, retry = false) {
   show("dashboard", false);
+  show("student-portal", false);
   show("workspace", false);
   show("entrance");
   el("entrance-title").textContent = title;
   el("entrance-note").textContent = note;
   show("login", login);
+  show("student-login", false);
+  show("student-register", false);
+  show("login-switch", login);
+  el("login-switch").textContent = "Вход для ученика";
+  el("login-switch").href = "/student";
+  feedback("login-error", "");
   show("retry", retry);
   if (login) el("password").focus();
 }
@@ -130,9 +140,9 @@ el("logout").onclick = async () => {
   try {
     await api("/api/logout", {});
     localStorage.removeItem("desk-teacher-session");
-    await dashboard();
+    await start();
   } catch (error) {
-    feedback("library-error", error.status ? error.message : "Нет связи с сервером.");
+    feedback(path[1] === "students" ? "roster-error" : "library-error", error.status ? error.message : "Нет связи с сервером.");
   }
 };
 
@@ -178,6 +188,10 @@ async function dashboard() {
     enableTeacherCache();
     show("entrance", false);
     show("dashboard");
+    show("board-library");
+    show("student-roster", false);
+    el("nav-boards").setAttribute("aria-current", "page");
+    el("nav-students").removeAttribute("aria-current");
     feedback("library-error", "");
     show("empty", !boards.length);
     const format = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
@@ -211,7 +225,13 @@ async function dashboard() {
         event.stopPropagation();
         promptDeleteBoard(board);
       };
-      wrap.append(link, del);
+      const notes = document.createElement("button");
+      notes.type = "button";
+      notes.className = "small card-notes";
+      notes.textContent = "Заметки";
+      notes.setAttribute("aria-label", "Заметки к доске " + board.title);
+      notes.onclick = () => school.editNotes(board, (error) => feedback("library-error", error));
+      wrap.append(link, del, notes);
       return wrap;
     }));
   } catch (error) {
@@ -275,9 +295,9 @@ async function compressImage(file) {
 }
 
 class Workspace {
-  constructor(id, guest, token) {
+  constructor(id, mode, token) {
     Object.assign(this, {
-      id, guest, token, endpoint: "/api/boards/" + id, cursor: null, live: "",
+      id, guest: mode === "guest", student: mode === "student", teacher: mode === "teacher", token, endpoint: "/api/boards/" + id, cursor: null, live: "",
       base: new Map(), observed: new Map(), queue: [], previews: [], cursors: [], lasers: [],
       connected: false, saving: false, stopped: false, shown: false,
       localWrites: 0, previewWait: 0, presenceWait: 0, cameraSaveTimer: 0,
@@ -289,30 +309,94 @@ class Workspace {
   }
 
   async connect() {
-    this.scope = this.guest ? await tokenScope(this.token) : "teacher";
-    const key = this.guest ? this.scope : localStorage.getItem("desk-teacher-session");
-    this.cacheKey = key ? this.id + ":" + key : null;
+    if (this.student) {
+      const knownStudent = localStorage.getItem("desk-student");
+      if (knownStudent) await this.setStudentScope(knownStudent);
+    } else {
+      this.scope = this.guest ? await tokenScope(this.token) : "teacher";
+      const key = this.guest ? this.scope : localStorage.getItem("desk-teacher-session");
+      this.cacheKey = key ? this.id + ":" + key : null;
+      await this.loadQueue();
+    }
+    window.addEventListener("pagehide", () => {
+      if (this.connection && !this.stopped) this.leave();
+      this.connection = null;
+      this.connected = false;
+    });
+    window.addEventListener("pageshow", ({ persisted }) => {
+      if (persisted && !this.stopped && !this.connection) void this.join();
+    });
+    await this.join();
+  }
+
+  join() {
+    this.connection = uid();
+    this.renderParticipants();
+    return this.poll(this.connection);
+  }
+
+  leave() {
+    const url = this.endpoint + "/leave";
+    const role = this.guest ? "guest" : this.student ? "student" : "teacher";
+    // A plain string lets the browser send a same-origin beacon without CORS mode.
+    const body = JSON.stringify({
+      role, client: this.client, connection: this.connection, invite: this.guest ? this.token : undefined,
+    });
+    const worker = navigator.serviceWorker?.controller;
+    if (worker) {
+      worker.postMessage({ type: "desk-leave", url, body });
+    } else if (!navigator.sendBeacon?.(url, body)) {
+      void fetch(url, { method: "POST", body, keepalive: true }).catch(() => {});
+    }
+  }
+
+  async loadQueue() {
     try {
       this.queue = await storage.pending(this.id + ":" + this.scope);
     } catch {
       this.localUnavailable = true;
     }
-    await this.poll();
+  }
+
+  async setStudentScope(student) {
+    this.scope = "student:" + student;
+    this.cacheKey = this.id + ":" + this.scope;
+    localStorage.setItem("desk-student", student);
+    await this.loadQueue();
+  }
+
+  cameraKey() {
+    return "desk-cam:" + this.id + (this.student ? ":" + this.scope : "");
   }
 
   request(action, payload, actor = this.client) {
     const headers = { "X-Desk-Client": actor };
     if (this.guest) headers.Authorization = "Bearer " + this.token;
+    if (this.student) headers["X-Desk-Role"] = "student";
+    if (this.connection) headers["X-Desk-Connection"] = this.connection;
     return api(this.endpoint + "/" + action, payload, headers);
   }
 
-  async poll() {
-    while (!this.stopped) {
+  async poll(connection) {
+    while (!this.stopped && this.connection === connection) {
       try {
         const query = this.cursor === null ? "" : "?after=" + this.cursor + "&live=" + encodeURIComponent(this.live);
         const state = await this.request("sync" + query);
+        if (this.connection !== connection || this.stopped) return;
         if (state.schema !== 1) throw new RequestError(422, "Обновите страницу для работы с этой версией доски.");
-        if (!this.guest && !this.cacheKey) this.cacheKey = this.id + ":" + enableTeacherCache();
+        if (this.student && !UUID.test(state.student || "")) {
+          throw new RequestError(422, "Обновите страницу для работы с этой версией доски.");
+        }
+        if (this.student && this.scope !== "student:" + state.student) {
+          if (this.shown) {
+            localStorage.setItem("desk-student", state.student);
+            location.reload();
+            return;
+          }
+          await this.setStudentScope(state.student);
+          if (this.connection !== connection || this.stopped) return;
+        }
+        if (this.teacher && !this.cacheKey) this.cacheKey = this.id + ":" + enableTeacherCache();
         this.connected = true;
         const changed = state.objects
           || state.events?.some((event) => event.change || event.changes)
@@ -334,6 +418,7 @@ class Workspace {
         if (changed) void this.cache();
         void this.flush();
       } catch (error) {
+        if (this.connection !== connection || this.stopped) return;
         if (this.deny(error)) break;
         this.connected = false;
         this.previews = [];
@@ -341,6 +426,7 @@ class Workspace {
         this.lasers = [];
         if (!this.shown && this.cacheKey) {
           const saved = await storage.snapshot(this.cacheKey).catch(() => null);
+          if (this.connection !== connection || this.stopped) return;
           if (saved) {
             this.accept(saved);
             this.ready();
@@ -360,7 +446,7 @@ class Workspace {
     if (this.cameraInitialized || !this.canvas) return;
     this.cameraInitialized = true;
     try {
-      const saved = JSON.parse(localStorage.getItem("desk-cam:" + this.id) || "null");
+      const saved = JSON.parse(localStorage.getItem(this.cameraKey()) || "null");
       if (saved && typeof saved.x === "number") {
         this.canvas.setCamera(saved);
         return;
@@ -374,13 +460,13 @@ class Workspace {
   saveLocalCamera() {
     if (!this.canvas) return;
     try {
-      localStorage.setItem("desk-cam:" + this.id, JSON.stringify(this.canvas.camera));
+      localStorage.setItem(this.cameraKey(), JSON.stringify(this.canvas.camera));
     } catch {}
   }
 
   scheduleCameraSave() {
     this.saveLocalCamera();
-    if (this.guest || !this.connected) return;
+    if (!this.teacher || !this.connected) return;
     clearTimeout(this.cameraSaveTimer);
     this.cameraSaveTimer = setTimeout(() => {
       if (this.connected && !this.stopped) {
@@ -396,13 +482,21 @@ class Workspace {
     this.closeInlineText();
     this.canvas?.abort();
     if (this.cacheKey) void storage.forgetSnapshot(this.cacheKey).catch(() => {});
-    if (error.status === 401 && !this.guest) {
+    if (error.status === 401 && this.student) {
+      school.requireStudent();
+    } else if (error.status === 401 && this.teacher) {
       localStorage.removeItem("desk-teacher-session");
       entrance("Доска для уроков", "Войдите, чтобы открыть доску.", true);
     } else {
-      entrance(this.guest ? "Доска недоступна" : "Не удалось открыть доску", error.message);
+      entrance(this.guest || this.student ? "Доска недоступна" : "Не удалось открыть доску", error.message);
+      if (this.student) {
+        el("login-switch").textContent = "Кабинет ученика";
+        show("login-switch");
+      }
     }
-    for (const id of ["editor", "invite", "export-dialog"]) if (el(id).open) el(id).close();
+    for (const id of ["editor", "invite", "export-dialog", "notes-dialog", "assignment-dialog", "homework-dialog"]) {
+      if (el(id).open) el(id).close();
+    }
     return true;
   }
 
@@ -415,6 +509,7 @@ class Workspace {
     }
     if (state.cursor !== undefined) this.cursor = state.cursor;
     this.live = state.live || "";
+    this.participants = state.participants;
     this.title = state.title;
     this.invite = state.invite || this.invite;
     this.previews = state.previews || [];
@@ -446,9 +541,14 @@ class Workspace {
     show("entrance", false);
     show("workspace");
     show("back", !this.guest);
-    show("rename", !this.guest);
-    show("share", !this.guest);
-    show("follow-me", !this.guest);
+    el("back").href = this.student ? "/student" : "/";
+    el("back").textContent = this.student ? "Мои уроки" : "Мои доски";
+    show("rename", this.teacher);
+    show("share", this.teacher);
+    show("follow-me", this.teacher);
+    show("board-notes", this.teacher);
+    show("board-assignment", this.teacher);
+    show("board-homework", !this.guest);
     show("guest-mark", this.guest);
     this.canvas ||= new BoardCanvas(el("canvas"), {
       put: (id, expected, value) => this.record("put", { object: id, expected, value }),
@@ -475,8 +575,17 @@ class Workspace {
     this.wire();
   }
 
+  renderParticipants() {
+    const visible = this.connected && navigator.onLine && Number.isInteger(this.participants);
+    show("participants", visible);
+    if (!visible) return;
+    const label = this.participants + " " + participantLabels[participantPlural.select(this.participants)];
+    if (el("participants").textContent !== label) el("participants").textContent = label;
+  }
+
   render() {
     if (!this.shown || this.stopped) return;
+    this.renderParticipants();
     const objects = new Map(this.base);
     let nextPosition = Number.MAX_SAFE_INTEGER - this.queue.length * 200;
 
@@ -794,6 +903,9 @@ class Workspace {
   }
 
   wire() {
+    el("board-notes").onclick = () => school.editNotes({ id: this.id, title: this.title }, notice);
+    el("board-assignment").onclick = () => school.assign(this.id, notice);
+    el("board-homework").onclick = () => school.openHomework(this.id, this.student, notice);
     const tools = [...document.querySelectorAll("[data-tool][aria-pressed]")];
     const colors = [...document.querySelectorAll("[data-color]")];
     const setTool = (tool) => {
@@ -862,7 +974,7 @@ class Workspace {
       for (const btn of gridButtons) btn.setAttribute("aria-pressed", String(btn.dataset.grid === currentGrid));
       localStorage.setItem("desk-grid:" + this.id, currentGrid);
       localStorage.setItem("desk-grid", currentGrid);
-      if (persist && !this.guest && this.connected) {
+      if (persist && this.teacher && this.connected) {
         this.serverGrid = currentGrid;
         void this.request("grid", { grid: currentGrid }).catch(() => {});
       }
@@ -972,7 +1084,7 @@ class Workspace {
     this.wireInvite();
 
     this.keys = (event) => {
-      if (this.stopped || el("editor").open || el("invite").open || el("export-dialog").open
+      if (this.stopped || document.querySelector("dialog[open]")
           || event.target.matches("input, select, textarea")) return;
       if (event.code === "Space" && !event.target.matches("button, a")) {
         this.canvas.space = true;
@@ -1061,14 +1173,20 @@ class Workspace {
   }
 }
 
+const school = setupSchool({ api, getClientId, entrance, teacherSession: enableTeacherCache });
+
 async function start() {
-  if (location.pathname === "/") {
-    await dashboard();
-    return;
+  switch (location.pathname) {
+    case "/": return dashboard();
+    case "/students": return school.roster();
+    case "/student": return school.portal();
+    case "/student/register": return school.register();
   }
-  const [, type, id] = path;
-  const guest = type === "join";
-  if (path.length !== 3 || (!guest && type !== "board") || !UUID.test(id)) {
+  const guest = path[1] === "join";
+  const student = path[1] === "student" && path[2] === "board" && path.length === 4;
+  const ordinary = path.length === 3 && (guest || path[1] === "board");
+  const id = student ? path[3] : path[2];
+  if ((!student && !ordinary) || !UUID.test(id)) {
     entrance("Доска недоступна", "Проверьте адрес доски.");
     return;
   }
@@ -1077,10 +1195,12 @@ async function start() {
     entrance("Доска недоступна", "Попросите преподавателя прислать полную ссылку.");
     return;
   }
-  await new Workspace(id, guest, token).connect();
+  await new Workspace(id, student ? "student" : guest ? "guest" : "teacher", token).connect();
 }
 
-if (path[1] === "join") window.addEventListener("hashchange", () => location.reload());
+if (path[1] === "join" || location.pathname === "/student/register") {
+  window.addEventListener("hashchange", () => location.reload());
+}
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});

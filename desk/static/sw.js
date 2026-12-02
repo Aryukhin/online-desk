@@ -1,5 +1,5 @@
-const CACHE = "desk-shell-v2";
-const ASSETS = ["/", "/style.css", "/app.js", "/canvas.js", "/storage.js"];
+const CACHE = "desk-shell-v4";
+const ASSETS = ["/", "/style.css", "/app.js", "/canvas.js", "/storage.js", "/school.js"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ASSETS)).then(() => self.skipWaiting()));
@@ -29,9 +29,16 @@ async function networkFirst(request, cacheKey) {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== self.location.origin) return;
-  if (event.request.mode === "navigate" && (url.pathname === "/" || /^\/(?:board|join)\/[a-f0-9-]{36}$/.test(url.pathname))) {
+  if (event.request.mode === "navigate" && (["/", "/students", "/student", "/student/register"].includes(url.pathname) || /^\/(?:board|join|student\/board)\/[a-f0-9-]{36}$/.test(url.pathname))) {
     event.respondWith(networkFirst(event.request, "/"));
   } else if (ASSETS.includes(url.pathname) && url.pathname !== "/") {
     event.respondWith(networkFirst(event.request, url.pathname));
   }
+});
+
+self.addEventListener("message", (event) => {
+  const { type, url, body } = event.data || {};
+  if (type !== "desk-leave" || typeof body !== "string"
+      || !/^\/api\/boards\/[a-f0-9-]{36}\/leave$/.test(url)) return;
+  event.waitUntil(fetch(url, { method: "POST", body }).catch(() => {}));
 });

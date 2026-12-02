@@ -2,6 +2,9 @@ services:
   app:
     build: .
     restart: unless-stopped
+    environment:
+      DESK_SMS_API_ID: "${DESK_SMS_API_ID:-}"
+      DESK_SMS_SENDER: "${DESK_SMS_SENDER:-}"
     volumes:
       - desk-data:/data
     healthcheck:
@@ -10,6 +13,19 @@ services:
       timeout: 5s
       start_period: 10s
       retries: 3
+  reminders:
+    build: .
+    profiles: [sms]
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      DESK_SMS_API_ID: "${DESK_SMS_API_ID:-}"
+      DESK_SMS_SENDER: "${DESK_SMS_SENDER:-}"
+    volumes:
+      - desk-data:/data
+    command: ["python", "-m", "desk", "reminders", "--loop"]
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped

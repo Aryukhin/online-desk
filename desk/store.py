@@ -8,6 +8,10 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .schema import DATABASE_VERSION, SCHOOL_SCHEMA
+
+SESSION_AGE = 30 * 86400
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -54,6 +58,16 @@ def password_hash(password, salt):
     return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
 
 
+def password_record(password):
+    salt = secrets.token_hex(16)
+    return salt + ":" + password_hash(password, salt)
+
+
+def check_password(password, record):
+    salt, expected = record.split(":")
+    return hmac.compare_digest(password_hash(password, salt), expected)
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -63,10 +77,14 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.connect() as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1, DATABASE_VERSION):
                 raise RuntimeError("Эта версия приложения не поддерживает формат базы.")
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+            if version == 0:
+                db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+            if version < DATABASE_VERSION:
+                db.executescript(SCHOOL_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM settings WHERE key='password'").fetchone():
                 return
@@ -95,18 +113,17 @@ class Store:
     def set_password(self, db, password):
         if not 12 <= len(password) <= 256:
             raise ValueError("Пароль должен содержать от 12 до 256 символов.")
-        salt = secrets.token_hex(16)
-        db.execute("INSERT OR REPLACE INTO settings VALUES ('password', ?)", (salt + ":" + password_hash(password, salt),))
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('password', ?)", (password_record(password),))
         db.execute("DELETE FROM sessions")
 
     def login(self, db, password):
-        salt, expected = db.execute("SELECT value FROM settings WHERE key='password'").fetchone()[0].split(":")
-        if not hmac.compare_digest(password_hash(password, salt), expected):
+        record = db.execute("SELECT value FROM settings WHERE key='password'").fetchone()[0]
+        if not check_password(password, record):
             return None
         token = secrets.token_urlsafe(32)
         now = int(time.time())
         db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
-        db.execute("INSERT INTO sessions VALUES (?, ?)", (digest(token), now + 30 * 86400))
+        db.execute("INSERT INTO sessions VALUES (?, ?)", (digest(token), now + SESSION_AGE))
         return token
 
     def snapshot(self, db, board):
