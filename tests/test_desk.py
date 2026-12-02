@@ -1,0 +1,298 @@
+import http.cookiejar
+import json
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+from wsgiref.simple_server import WSGIRequestHandler, make_server
+
+from desk.__main__ import LocalServer, backup
+from desk.store import Store
+from desk.web import App
+
+PASSWORD = "fixture-password-for-desk"
+
+
+class TestServer(LocalServer):
+    daemon_threads = False
+
+
+class QuietHandler(WSGIRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+@contextmanager
+def serve(path, password=None):
+    with make_server("127.0.0.1", 0, App(Store(path, password)), TestServer, QuietHandler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def identity():
+    return str(uuid.uuid4())
+
+
+class Client:
+    def __init__(self, base, token=None):
+        self.base = base
+        self.token = token
+        self.actor = identity()
+        self.http = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+    def call(self, path, payload=None):
+        headers = {"X-Desk-Client": self.actor}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode()
+            headers["Content-Type"] = "application/json"
+        request = Request(self.base + path, data=data, headers=headers)
+        with self.http.open(request, timeout=5) as response:
+            return json.load(response)
+
+
+def put(value, object_id=None, expected=None):
+    return {"id": identity(), "kind": "put", "object": object_id or identity(), "expected": expected, "value": value}
+
+
+def stroke(color="#275fe5"):
+    return {"type": "stroke", "points": [[12, 14], [18, 19]], "color": color, "width": 4}
+
+
+class DeskTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.database = self.directory / "live" / "desk.sqlite3"
+        self.base = self.enterContext(serve(self.database, PASSWORD))
+        self.teacher = Client(self.base)
+        self.teacher.call("/api/login", {"password": PASSWORD})
+        self.board = self.teacher.call("/api/boards", {"title": "Урок"})["id"]
+        self.path = "/api/boards/" + self.board
+        self.token = self.teacher.call(self.path + "/sync")["invite"]
+        self.guest = Client(self.base, self.token)
+
+    def sync(self, client=None):
+        return (client or self.teacher).call(self.path + "/sync")
+
+    def op(self, op, client=None):
+        return (client or self.teacher).call(self.path + "/operation", op)
+
+    def undo(self, client=None):
+        return self.op({"id": identity(), "kind": "undo"}, client)
+
+    def redo(self, client=None):
+        return self.op({"id": identity(), "kind": "redo"}, client)
+
+    def assert_http(self, status, action):
+        with self.assertRaises(HTTPError) as error:
+            action()
+        self.assertEqual(error.exception.code, status)
+        error.exception.close()
+
+    def test_round_trip_restart_and_restore(self):
+        values = [stroke(), {"type": "text", "text": "Решить x² = 4", "x": -2, "y": 123.5, "color": "#c53947"}]
+        for value in values:
+            self.op(put(value))
+        path = self.directory / "recreated" / "desk.sqlite3"
+        started = time.monotonic()
+        backup(self.database, path)
+        with serve(path) as restored:
+            teacher = Client(restored)
+            teacher.call("/api/login", {"password": PASSWORD})
+            state = teacher.call(self.path + "/sync")
+            self.assertEqual(state["schema"], 1)
+            self.assertEqual(state["title"], "Урок")
+            self.assertEqual(state["invite"], self.token)
+            self.assertEqual([item["value"] for item in state["objects"]], values)
+            elapsed = time.monotonic() - started
+        print(f"SQLite backup + restore + access verification: {elapsed:.2f} s (local fixture)")
+
+    def test_idempotence_and_independent_changes(self):
+        before = self.sync()
+        teacher = put(stroke())
+        guest = put(stroke("#14795c"))
+        first = self.op(teacher)
+        self.op(guest, self.guest)
+        self.assertEqual(self.op(teacher), first)
+        delta = self.teacher.call(self.path + "/sync?after=" + str(before["cursor"]) + "&live=" + before["live"])
+        self.assertEqual([event["id"] for event in delta["events"]], [teacher["id"], guest["id"]])
+        self.assertEqual([item["id"] for item in self.sync()["objects"]], [teacher["object"], guest["object"]])
+
+    def test_invite_isolation_and_revocation(self):
+        second = self.teacher.call("/api/boards", {"title": "Другая доска"})["id"]
+        self.assert_http(401, lambda: self.guest.call("/api/boards"))
+        self.assert_http(403, lambda: self.guest.call("/api/boards/" + second + "/sync"))
+        self.assert_http(403, lambda: self.guest.call(self.path + "/name", {"title": "Переименовать"}))
+        self.teacher.call(self.path + "/name", {"title": "Алгебра"})
+        self.assertEqual(self.sync(self.guest)["title"], "Алгебра")
+        new = self.teacher.call(self.path + "/invite", {})["invite"]
+        self.assert_http(403, lambda: self.sync(self.guest))
+        self.assert_http(403, lambda: self.op(put(stroke()), self.guest))
+        self.assertEqual(self.sync(Client(self.base, new))["objects"], [])
+
+    def test_preview_is_transient(self):
+        write = put(stroke())
+        self.teacher.call(self.path + "/preview", {"id": write["object"], "stroke": write["value"]})
+        state = self.sync(self.guest)
+        self.assertEqual(state["objects"], [])
+        self.assertEqual(state["previews"], [{"id": write["object"], "value": write["value"]}])
+        self.op(write)
+        state = self.sync(self.guest)
+        self.assertEqual(len(state["objects"]), 1)
+        self.assertEqual(state["previews"], [])
+
+    def test_undo_only_own_action_and_requires_current_revision(self):
+        first = put(stroke())
+        self.op(first)
+        other = put(stroke("#14795c"))
+        self.op(other, self.guest)
+        self.assertEqual(self.undo()["status"], "applied")
+        self.assertEqual([item["id"] for item in self.sync()["objects"]], [other["object"]])
+
+        create = put(stroke())
+        self.op(create)
+        move = put({**stroke(), "points": [[30, 40]]}, create["object"], create["id"])
+        self.op(move, self.guest)
+        self.assertEqual(self.undo()["status"], "conflict")
+        self.assertEqual(self.op(put(stroke(), create["object"], create["id"]))["status"], "conflict")
+        self.assertEqual(self.undo(self.guest)["status"], "applied")
+        self.assertEqual(self.undo()["status"], "applied")
+        self.assertEqual(self.undo()["status"], "empty")
+
+    def test_multiple_undos_and_deleted_object_restore(self):
+        create = put(stroke())
+        self.op(create)
+        move = put(stroke("#14795c"), create["object"], create["id"])
+        self.op(move)
+        self.op({"id": identity(), "kind": "delete", "object": create["object"], "expected": move["id"]})
+        self.assertEqual(self.sync()["objects"], [])
+        self.assertEqual(self.undo()["change"]["value"], move["value"])
+        self.assertEqual(self.undo()["change"]["value"], create["value"])
+        self.assertIsNone(self.undo()["change"]["value"])
+
+    def test_undo_skips_conflicted_object_and_redo_restores(self):
+        first = put(stroke("#17253d"))
+        second = put(stroke("#275fe5"))
+        self.op(first)
+        self.op(second)
+        guest_edit = put({**stroke("#275fe5"), "points": [[99, 99]]}, second["object"], second["id"])
+        self.op(guest_edit, self.guest)
+
+        res = self.undo()
+        self.assertEqual(res["status"], "applied")
+        self.assertTrue(res.get("skipped"))
+        self.assertEqual(res["change"]["id"], first["object"])
+        self.assertIsNone(res["change"]["value"])
+        self.assertEqual([item["id"] for item in self.sync()["objects"]], [second["object"]])
+
+        redone = self.redo()
+        self.assertEqual(redone["status"], "applied")
+        self.assertEqual(redone["change"]["id"], first["object"])
+        self.assertEqual(redone["change"]["value"], first["value"])
+        self.assertEqual(len(self.sync()["objects"]), 2)
+
+        self.assertEqual(self.undo()["status"], "applied")
+        self.op(put(stroke("#14795c")))
+        self.assertEqual(self.redo()["status"], "empty")
+
+    def test_batch_move_delete_undo_and_redo(self):
+        a = put(stroke("#17253d"))
+        b = put(stroke("#c53947"))
+        self.op(a)
+        self.op(b)
+        move_batch = {
+            "id": identity(),
+            "kind": "batch",
+            "ops": [
+                {"kind": "put", "object": a["object"], "expected": a["id"], "value": {**a["value"], "points": [[50, 50], [60, 60]]}},
+                {"kind": "put", "object": b["object"], "expected": b["id"], "value": {**b["value"], "points": [[70, 70], [80, 80]]}},
+            ],
+        }
+        moved = self.op(move_batch)
+        self.assertEqual(moved["status"], "applied")
+        self.assertEqual(len(moved["changes"]), 2)
+
+        del_batch = {
+            "id": identity(),
+            "kind": "batch",
+            "ops": [
+                {"kind": "delete", "object": a["object"], "expected": move_batch["id"]},
+                {"kind": "delete", "object": b["object"], "expected": move_batch["id"]},
+            ],
+        }
+        self.assertEqual(self.op(del_batch)["status"], "applied")
+        self.assertEqual(self.sync()["objects"], [])
+
+        undone = self.undo()
+        self.assertEqual(undone["status"], "applied")
+        self.assertEqual(len(undone["changes"]), 2)
+        self.assertEqual(len(self.sync()["objects"]), 2)
+
+        redone = self.redo()
+        self.assertEqual(redone["status"], "applied")
+        self.assertEqual(self.sync()["objects"], [])
+
+    def test_new_object_types_and_validation(self):
+        highlighter = {"type": "stroke", "points": [[1, 1], [10, 10]], "color": "#d97706", "width": 24, "opacity": 0.35}
+        sized_text = {"type": "text", "x": 10, "y": 20, "text": "Формула", "color": "#17253d", "size": 34}
+        arrow = {"type": "shape", "shape": "arrow", "x1": 0, "y1": 0, "x2": 100, "y2": 50, "color": "#275fe5", "width": 4}
+        image = {"type": "image", "x": 5, "y": 5, "w": 120, "h": 80, "src": "data:image/png;base64,iVBORw0KGgo="}
+        for val in (highlighter, sized_text, arrow, image):
+            self.assertEqual(self.op(put(val))["status"], "applied")
+        self.assertEqual([o["value"] for o in self.sync()["objects"]], [highlighter, sized_text, arrow, image])
+
+        # SVG data URLs must be rejected
+        bad_svg = {"type": "image", "x": 0, "y": 0, "w": 10, "h": 10, "src": "data:image/svg+xml;base64,PHN2Zz4="}
+        self.assert_http(400, lambda: self.op(put(bad_svg)))
+
+        # Shape live preview works
+        shape_id = identity()
+        self.teacher.call(self.path + "/preview", {"id": shape_id, "item": arrow})
+        self.assertEqual(self.sync(self.guest)["previews"], [{"id": shape_id, "value": arrow}])
+
+    def test_presence_cursors_laser_follow_and_saved_view(self):
+        box = {"left": 100, "top": 200, "right": 900, "bottom": 700}
+        follow_id = identity()
+        self.teacher.call(self.path + "/presence", {
+            "cursor": [150, 250],
+            "laser": [[150, 250], [180, 260]],
+            "follow": {"id": follow_id, **box},
+        })
+        state = self.sync(self.guest)
+        self.assertEqual(state["cursors"], [{"role": "teacher", "point": [150, 250]}])
+        self.assertEqual(state["lasers"], [{"role": "teacher", "points": [[150, 250], [180, 260]]}])
+        self.assertEqual(state["follow"], {"id": follow_id, **box})
+        self.assertEqual(state["view"], box)
+        self.assert_http(403, lambda: self.guest.call(self.path + "/presence", {"follow": {"id": identity(), **box}}))
+
+    def test_grid_setting_syncs_and_persists(self):
+        self.assertEqual(self.sync()["grid"], "dots")
+        self.assert_http(403, lambda: self.guest.call(self.path + "/grid", {"grid": "grid"}))
+        self.assert_http(400, lambda: self.teacher.call(self.path + "/grid", {"grid": "invalid"}))
+        self.assertEqual(self.teacher.call(self.path + "/grid", {"grid": "grid"})["grid"], "grid")
+        self.assertEqual(self.sync(self.guest)["grid"], "grid")
+
+    def test_delete_board(self):
+        self.assert_http(403, lambda: self.guest.call(self.path + "/delete", {}))
+        self.teacher.call(self.path + "/delete", {})
+        self.assertEqual(self.teacher.call("/api/boards")["boards"], [])
+        self.assert_http(404, lambda: self.sync(self.teacher))
+        self.assert_http(403, lambda: self.sync(self.guest))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#17253d">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23224ed0'/%3E%3Cpath d='M14 38c8-18 16 14 24-4s12-10 12-10' stroke='%23fff' stroke-width='6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <title>Доска для уроков</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main id="dashboard" class="dashboard" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="/"><span class="monogram" aria-hidden="true">∿</span> Онлайн-доска</a>
+      <span class="sidebar-current">Мои доски</span>
+      <button id="logout" class="sidebar-exit" type="button">Выйти</button>
+    </aside>
+    <section class="library" aria-labelledby="library-title">
+      <div class="library-header">
+        <h1 id="library-title">Мои доски</h1>
+        <button id="new-board" class="primary" type="button"><span aria-hidden="true">＋</span> Новая доска</button>
+      </div>
+      <p id="library-error" class="error" role="alert" hidden></p>
+      <div id="board-list" class="board-list"></div>
+      <div id="empty" class="empty" hidden>
+        <span class="empty-board" aria-hidden="true">∿</span>
+        <h2>Пока нет досок</h2>
+        <p>Создайте доску и отправьте ссылку ученику.</p>
+        <button id="empty-create" class="primary" type="button">Создать доску</button>
+      </div>
+    </section>
+  </main>
+
+  <main id="entrance" class="entrance">
+    <section class="login-panel">
+      <div class="brand"><span class="monogram" aria-hidden="true">∿</span> Онлайн-доска</div>
+      <h1 id="entrance-title">Доска для уроков</h1>
+      <p id="entrance-note" role="status">Загрузка…</p>
+      <form id="login" hidden>
+        <label for="password">Пароль преподавателя</label>
+        <input id="password" type="password" name="password" autocomplete="current-password" maxlength="256" required>
+        <button class="primary" type="submit">Войти</button>
+      </form>
+      <button id="retry" type="button" hidden>Повторить</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </section>
+  </main>
+
+  <main id="workspace" class="workspace" hidden>
+    <header class="board-header">
+      <a id="back" class="board-back" href="/">Мои доски</a>
+      <span id="guest-mark" class="monogram" aria-hidden="true" hidden>∿</span>
+      <div class="board-heading">
+        <h1 id="board-title">Доска</h1>
+        <button id="rename" class="small quiet" type="button" title="Переименовать" aria-label="Переименовать доску">✎</button>
+      </div>
+      <div id="status" class="status" role="status" data-state="working">Подключение…</div>
+      <div class="header-actions">
+        <button id="follow-me" type="button" class="small" title="Показать ученику мой текущий экран" hidden>◎ Позвать</button>
+        <button id="export-btn" type="button" class="small" title="Сохранить доску в PNG или PDF">⤓ Экспорт</button>
+        <button id="share" type="button" class="primary small">Ссылка ученику</button>
+      </div>
+    </header>
+    <div id="stage" class="stage">
+      <canvas id="canvas" aria-label="Рабочая область доски"></canvas>
+
+      <div id="tool-tray" class="tool-tray" data-side="left">
+        <div class="tray-bar">
+          <button id="stylus-only" type="button" class="tray-chip" aria-pressed="false" title="Режим iPad: стилус рисует, палец двигает холст">Стилус</button>
+          <button id="tray-dock" type="button" class="tray-icon" title="Перенести панель влево / вправо" aria-label="Перенести панель">⇄</button>
+          <button id="tray-collapse" type="button" class="tray-icon" aria-expanded="true" title="Свернуть панель" aria-label="Свернуть панель">−</button>
+        </div>
+        <div id="tray-body" class="tray-body">
+          <div class="tool-row" role="group" aria-label="Инструменты доски">
+            <button type="button" data-tool="pen" aria-pressed="true" title="Перо (P)"><span aria-hidden="true">✎</span>Перо</button>
+            <button type="button" data-tool="highlighter" aria-pressed="false" title="Маркер (M)"><span aria-hidden="true">🖍</span>Маркер</button>
+            <button type="button" data-tool="eraser" aria-pressed="false" title="Ластик (E)"><span aria-hidden="true">⌫</span>Ластик</button>
+            <button type="button" data-tool="text" aria-pressed="false" title="Текст (T)"><span aria-hidden="true">T</span>Текст</button>
+            <button type="button" data-tool="select" aria-pressed="false" title="Выделить (V)"><span aria-hidden="true">◩</span>Выбор</button>
+            <button type="button" data-tool="hand" aria-pressed="false" title="Перемещение (H или пробел)"><span aria-hidden="true">✥</span>Рука</button>
+            <button type="button" data-tool="laser" aria-pressed="false" title="Указка (L)"><span aria-hidden="true">◉</span>Указка</button>
+            <button type="button" id="add-image" title="Вставить картинку или Ctrl+V"><span aria-hidden="true">🖼</span>Фото</button>
+          </div>
+          <div class="shape-row" role="group" aria-label="Фигуры (Shift — ровные углы)">
+            <button type="button" data-tool="line" aria-pressed="false" title="Прямая линия (Shift — ровные углы)" aria-label="Линия">╱</button>
+            <button type="button" data-tool="arrow" aria-pressed="false" title="Стрелка (Shift — ровные углы)" aria-label="Стрелка">↗</button>
+            <button type="button" data-tool="rect" aria-pressed="false" title="Прямоугольник (Shift — квадрат)" aria-label="Прямоугольник">▭</button>
+            <button type="button" data-tool="ellipse" aria-pressed="false" title="Окружность / овал (Shift — круг)" aria-label="Окружность">◯</button>
+          </div>
+          <div class="grid-row" role="group" aria-label="Фон доски">
+            <button type="button" data-grid="blank" aria-pressed="false" title="Чистый лист" aria-label="Чистый лист">▢</button>
+            <button type="button" data-grid="dots" aria-pressed="true" title="Точки" aria-label="Точки">∷</button>
+            <button type="button" data-grid="grid" aria-pressed="false" title="Клетка (масштабируется с холстом)" aria-label="Клетка">⊞</button>
+            <button type="button" data-grid="lines" aria-pressed="false" title="Линейка" aria-label="Линейка">☰</button>
+          </div>
+          <div class="tool-options" role="group" aria-label="Цвет, толщина и шрифт">
+            <div class="swatches">
+              <button type="button" data-color="#17253d" aria-label="Тёмно-синий" aria-pressed="true"></button>
+              <button type="button" data-color="#275fe5" aria-label="Синий" aria-pressed="false"></button>
+              <button type="button" data-color="#c53947" aria-label="Красный" aria-pressed="false"></button>
+              <button type="button" data-color="#14795c" aria-label="Зелёный" aria-pressed="false"></button>
+              <button type="button" data-color="#d97706" aria-label="Оранжевый" aria-pressed="false"></button>
+              <input id="color" type="color" value="#17253d" title="Другой цвет" aria-label="Другой цвет">
+            </div>
+            <div class="size-row">
+              <select id="width" aria-label="Толщина пера" title="Толщина пера">
+                <option value="2">2 px</option>
+                <option value="4" selected>4 px</option>
+                <option value="8">8 px</option>
+                <option value="14">14 px</option>
+              </select>
+              <select id="font-size" aria-label="Размер шрифта" title="Размер шрифта">
+                <option value="16">16 pt</option>
+                <option value="23" selected>23 pt</option>
+                <option value="34">34 pt</option>
+                <option value="48">48 pt</option>
+              </select>
+            </div>
+          </div>
+          <div class="tool-row actions" role="group" aria-label="Действия с объектами">
+            <button type="button" id="undo" title="Отменить моё действие (Ctrl или ⌘ + Z)"><span aria-hidden="true">↶</span>Отмена</button>
+            <button type="button" id="redo" title="Повторить действие (Ctrl или ⌘ + Shift + Z)"><span aria-hidden="true">↷</span>Повтор</button>
+            <button type="button" id="edit-selected" title="Изменить выбранный текст" disabled><span aria-hidden="true">✎</span>Править</button>
+            <button type="button" id="erase" title="Удалить выбранное (Delete)" disabled><span aria-hidden="true">×</span>Удалить</button>
+          </div>
+        </div>
+      </div>
+
+      <input id="image-file" type="file" accept="image/*" hidden>
+
+      <div id="inline-editor" class="inline-editor" hidden>
+        <textarea id="inline-text" aria-label="Текст на доске" maxlength="2000" rows="3" placeholder="Введите текст…"></textarea>
+        <div class="inline-actions">
+          <button id="inline-cancel" type="button" class="small">Отмена</button>
+          <button id="inline-save" type="button" class="primary small">Сохранить</button>
+        </div>
+      </div>
+
+      <div id="board-notice" class="board-notice" role="status" hidden></div>
+      <div class="zoom" role="group" aria-label="Фон и масштаб">
+        <button id="grid-mode" type="button" title="Переключить фон доски (точки / клетка / линейка / чистый)" aria-label="Фон доски">Точки</button>
+        <span class="zoom-sep" aria-hidden="true"></span>
+        <button id="zoom-out" type="button" aria-label="Уменьшить масштаб">−</button>
+        <button id="zoom-reset" type="button" title="Вернуть 100%">100%</button>
+        <button id="zoom-in" type="button" aria-label="Увеличить масштаб">+</button>
+        <button id="fit" type="button" title="Показать все объекты" aria-label="Показать все объекты">▣</button>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="editor-form">
+      <h2 id="editor-title"></h2>
+      <label id="editor-label" for="editor-input">Название</label>
+      <input id="editor-input" maxlength="100">
+      <p id="editor-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="editor-cancel" type="button">Отмена</button>
+        <button id="editor-save" class="primary" type="submit">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="invite" aria-labelledby="invite-title">
+    <div class="invite-panel">
+      <h2 id="invite-title">Ссылка ученику</h2>
+      <p>По ссылке можно открывать и редактировать эту доску.</p>
+      <label for="invite-link">Адрес доски</label>
+      <input id="invite-link" type="url" readonly>
+      <p id="invite-feedback" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button id="invite-close" type="button">Закрыть</button>
+        <button id="invite-copy" class="primary" type="button">Копировать</button>
+      </div>
+      <div class="invite-rotate">
+        <button id="invite-rotate" type="button" class="quiet">Заменить ссылку</button>
+        <button id="invite-confirm" type="button" hidden>Отключить старую ссылку</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="export-dialog" aria-labelledby="export-title">
+    <div class="invite-panel">
+      <h2 id="export-title">Экспорт доски</h2>
+      <p>Сохраните текущий конспект урока картинкой PNG или распечатайте в PDF.</p>
+      <div class="dialog-actions">
+        <button id="export-close" type="button">Закрыть</button>
+        <button id="export-pdf" type="button">Печать / PDF</button>
+        <button id="export-png" class="primary" type="button">Скачать PNG</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="confirm-delete" aria-labelledby="delete-title">
+    <div class="invite-panel">
+      <h2 id="delete-title">Удалить доску?</h2>
+      <p id="delete-message">Доска и все материалы на ней будут удалены без возможности восстановления.</p>
+      <p id="delete-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="delete-cancel" type="button">Отмена</button>
+        <button id="delete-ok" class="danger" type="button">Удалить</button>
+      </div>
+    </div>
+  </dialog>
+
+  <img id="print-sheet" class="print-sheet" alt="">
+</body>
+</html>

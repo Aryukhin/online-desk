@@ -1,0 +1,34 @@
+let database;
+
+function openStorage() {
+  if (!database) {
+    database = new Promise((resolve, reject) => {
+      const request = indexedDB.open("online-desk", 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore("boards");
+        const queue = request.result.createObjectStore("queue", { keyPath: "index", autoIncrement: true });
+        queue.createIndex("board", "board");
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+  return database;
+}
+
+async function transaction(store, mode, action) {
+  const db = await openStorage();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, mode);
+    const request = action(tx.objectStore(store));
+    tx.oncomplete = () => resolve(request.result);
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+}
+
+export const snapshot = (board) => transaction("boards", "readonly", (store) => store.get(board));
+export const saveSnapshot = (board, state) => transaction("boards", "readwrite", (store) => store.put(state, board));
+export const forgetSnapshot = (board) => transaction("boards", "readwrite", (store) => store.delete(board));
+export const pending = (board) => transaction("queue", "readonly", (store) => store.index("board").getAll(board));
+export const enqueue = (item) => transaction("queue", "readwrite", (store) => store.add(item));
+export const remove = (index) => transaction("queue", "readwrite", (store) => store.delete(index));
