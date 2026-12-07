@@ -1,16 +1,58 @@
+import json
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request
 
+from desk.messaging import Messengers, poll_telegram
+from desk.schema import DATABASE_VERSION
 from desk.sms import REMINDER_LEAD, SmsError, send_reminders
 from desk.store import SCHEMA, Store, password_record
 from tests.test_desk import Client, PASSWORD, identity, put, serve, stroke
+
+
+class FakeMessenger:
+    def __init__(self):
+        self.messages = []
+        self.codes = []
+        self.incoming = []
+
+    def link(self, token):
+        return "https://t.me/desk_example_bot?start=" + token
+
+    def updates(self, offset):
+        return [update for update in self.incoming if update["update_id"] >= offset]
+
+    def remind(self, address, text, due, link):
+        self.messages.append((address, text, due, link))
+
+    def verify(self, address, code):
+        self.codes.append((address, code))
+
+
+class MessengerConfigTests(unittest.TestCase):
+    def test_explicit_http_address_without_domain(self):
+        with patch.dict("os.environ", {
+            "DESK_PUBLIC_URL": "http://192.0.2.1:8000",
+            "DESK_TELEGRAM_BOT_TOKEN": "fixture",
+            "DESK_TELEGRAM_BOT_NAME": "test_desk_bot",
+            "DESK_WHATSAPP_TOKEN": "fixture",
+            "DESK_WHATSAPP_PHONE_ID": "1234",
+            "DESK_WHATSAPP_CODE_TEMPLATE": "test_code",
+            "DESK_WHATSAPP_REMINDER_TEMPLATE": "test_reminder",
+        }, clear=True):
+            configured = Messengers.configured()
+        self.assertEqual(configured.public_url, "http://192.0.2.1:8000")
+        self.assertIsNotNone(configured.telegram)
+        self.assertIsNotNone(configured.whatsapp)
 
 
 class SchoolTests(unittest.TestCase):
@@ -19,7 +61,10 @@ class SchoolTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.database = Path(directory.name) / "desk.sqlite3"
         self.messages = []
-        self.base = self.enterContext(serve(self.database, PASSWORD, lambda *message: self.messages.append(message)))
+        self.telegram, self.whatsapp = FakeMessenger(), FakeMessenger()
+        self.messengers = Messengers(self.telegram, self.whatsapp, "https://board.example.test")
+        self.base = self.enterContext(serve(self.database, PASSWORD, lambda *message: self.messages.append(message),
+                                            self.messengers))
         self.teacher = Client(self.base)
         self.teacher.call("/api/login", {"password": PASSWORD})
         self.board = self.teacher.call("/api/boards", {"title": "Урок 1"})["id"]
@@ -151,7 +196,7 @@ class SchoolTests(unittest.TestCase):
         assignment = self.task(now + 600)
         store = Store(self.database)
         with store.connect() as db:
-            db.execute("UPDATE students SET phone=? WHERE id=?", ("+79991234567", self.alice))
+            db.execute("UPDATE students SET phone=?,reminder_channel='sms' WHERE id=?", ("+79991234567", self.alice))
         def gateway(_, __):
             raise SmsError(uncertain=True)
         with self.assertLogs("desk.sms", level="WARNING"):
@@ -160,22 +205,98 @@ class SchoolTests(unittest.TestCase):
         self.assertEqual([(entry["id"], entry["reminder"]) for entry in entries], [(assignment, "unknown")])
         self.assertEqual(send_reminders(store, gateway, now + 3), 0)
 
+    def test_profile_and_two_lessons_keep_assignments_and_objects_separate(self):
+        profile = "/api/students/" + self.alice + "/profile"
+        fields = {"name": "Алиса", "subject": "Алгебра", "level": "7 класс", "goals": "Дроби", "notes": "Личная запись"}
+        self.teacher.call(profile, fields)
+        self.assertEqual(self.teacher.call(profile), fields)
+        self.assert_http(401, lambda: self.student.call(profile))
+        first = self.teacher.call(self.path + "/lessons", {"title": "Дроби", "day": "2026-12-06"})["id"]
+        second = self.teacher.call(self.path + "/lessons", {"title": "Уравнения", "day": "2026-12-07"})["id"]
+        lesson = "/api/boards/" + first
+        self.teacher.call(self.path + "/operation", put(stroke()))
+        self.teacher.call(lesson + "/operation", put(stroke("#14795c")))
+        token = self.teacher.call(self.path + "/sync")["invite"]
+        guest = Client(self.base, token)
+        self.assertEqual(self.student.call(lesson + "/sync")["objects"][0]["value"]["color"], "#14795c")
+        self.assertEqual(guest.call("/api/boards/" + second + "/sync")["objects"], [])
+        self.assertEqual([x["id"] for x in guest.call(self.path + "/lessons")["lessons"]],
+                         [second, first, self.board])
+        self.assertEqual(len(self.teacher.call("/api/boards")["boards"]), 1)
+
+        due = int(time.time()) + 3600
+        task = self.teacher.call(lesson + "/homework", {"student": self.alice, "text": "Решить дроби", "due": due})["id"]
+        record = self.student.call("/api/student")["homework"][0]
+        self.assertEqual((record["lesson"], record["title"], record["day"]), (first, "Дроби", "2026-12-06"))
+        self.assertEqual(self.student.call(self.path + "/homework")["homework"], [])
+        self.teacher.call(lesson + "/homework", {"student": self.alice, "id": task, "action": "complete"})
+        self.assertTrue(self.student.call(lesson + "/homework")["homework"][0]["completed"])
+        self.teacher.call(lesson + "/homework", {"student": self.alice, "id": task, "action": "delete"})
+        self.assertEqual(self.student.call(lesson + "/homework")["homework"], [])
+        self.teacher.call(self.path + "/invite", {})
+        self.assert_http(403, lambda: guest.call(lesson + "/sync"))
+        self.teacher.call(self.path + "/delete", {})
+        self.assert_http(403, lambda: self.student.call(lesson + "/sync"))
+
+    def test_messenger_enrollment_delivery_and_disable(self):
+        due = int(time.time()) + 3600
+        self.task(due, "Решить уравнение")
+        link = self.student.call("/api/student/notifications", {"channel": "telegram"})["link"]
+        token = parse_qs(urlsplit(link).query)["start"][0]
+        self.telegram.incoming.append({"update_id": 1, "message": {
+            "chat": {"type": "private", "id": 1234}, "text": "/start " + token,
+        }})
+        store = Store(self.database)
+        poll_telegram(store, self.telegram)
+        self.assertEqual(self.student.call("/api/student")["student"]["reminder_channel"], "telegram")
+        self.assertEqual(send_reminders(store, messengers=self.messengers), 1)
+        self.assertEqual(self.telegram.messages[0][0:2], ("1234", "Решить уравнение"))
+        self.assertIn(self.board, self.telegram.messages[0][3])
+        self.assertEqual(send_reminders(store, messengers=self.messengers), 0)
+
+        self.student.call("/api/student/phone/start", {"phone": "+79990000001", "channel": "whatsapp"})
+        self.student.call("/api/student/phone/confirm", {"code": self.whatsapp.codes[0][1]})
+        self.assertEqual(self.student.call("/api/student")["student"]["reminder_channel"], "whatsapp")
+        self.task(due, "Задание WhatsApp")
+        self.assertEqual(send_reminders(store, messengers=self.messengers), 1)
+        self.assertEqual(self.whatsapp.messages[0][0:2], ("+79990000001", "Задание WhatsApp"))
+        self.student.call("/api/student/notifications", {"channel": "off"})
+        self.task(due, "Без напоминания")
+        self.assertEqual(send_reminders(store, messengers=self.messengers), 0)
+
     def test_version_one_database_migrates_with_existing_material(self):
         old = self.database.parent / "v1.sqlite3"
         board = identity()
         invite = "a" * 43
-        with sqlite3.connect(old) as db:
+        with closing(sqlite3.connect(old)) as db, db:
             db.executescript(SCHEMA)
             db.execute("INSERT INTO settings VALUES ('password', ?)", (password_record(PASSWORD),))
             db.execute("INSERT INTO boards VALUES (?,?,?,?)", (board, "Старая доска", invite, 1))
+            raw = {"type": "image", "x": 1, "y": 2, "w": 30, "h": 40,
+                   "src": "data:image/png;base64,iVBORw0KGgo="}
+            obj, rev = identity(), identity()
+            db.execute("INSERT INTO objects VALUES (?,?,?,?,?,?)", (board, obj, rev, rev, 1, json.dumps(raw)))
+            snapshot = {"id": obj, "revision": rev, "source": rev, "position": 1, "value": raw}
+            db.execute("INSERT INTO operations (seq,board,id,actor,kind,status,target,after) VALUES (?,?,?,?,?,?,?,?)",
+                       (1, board, rev, "teacher:test", "put", "applied", obj, json.dumps(snapshot)))
         with serve(old) as address:
             guest = Client(address, invite)
-            self.assertEqual(guest.call("/api/boards/" + board + "/sync")["title"], "Старая доска")
+            path = "/api/boards/" + board
+            state = guest.call(path + "/sync")
+            self.assertEqual(state["title"], "Старая доска")
+            asset = state["objects"][0]["value"]["asset"]
+            with guest.http.open(Request(address + path + "/assets/" + asset, headers={
+                "Authorization": "Bearer " + invite, "X-Desk-Client": guest.actor,
+            })) as response:
+                self.assertEqual(response.read(), b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(response.headers["Content-Type"], "image/png")
             teacher = Client(address)
             teacher.call("/api/login", {"password": PASSWORD})
             self.assertEqual(teacher.call("/api/students"), {"students": []})
-        with sqlite3.connect(old) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        with closing(sqlite3.connect(old)) as db, db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], DATABASE_VERSION)
+            self.assertNotIn("base64", db.execute("SELECT after FROM operations").fetchone()[0])
+            self.assertEqual(db.execute("SELECT count(*) FROM board_assets").fetchone()[0], 1)
 
 
 if __name__ == "__main__":

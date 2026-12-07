@@ -5,7 +5,8 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from tests.test_desk import PASSWORD, serve
+from tests.asgi_server import serve
+from tests.test_desk import PASSWORD
 
 
 def main():
@@ -18,8 +19,11 @@ def main():
         student = browser.new_page(viewport={"width": 390, "height": 820}, has_touch=True, is_mobile=True)
         guest = browser.new_context().new_page()
         errors = []
+        live_http = []
         for page in (teacher, student, guest):
             page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("request", lambda request: live_http.append(request.method)
+                    if request.url.split("?")[0].endswith(("/sync", "/preview", "/presence", "/operation")) else None)
 
         teacher.goto(url)
         teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
@@ -67,11 +71,12 @@ def main():
         expect(student.get_by_role("heading", name="Анна", exact=True)).to_be_visible()
         assert student.evaluate("document.documentElement.scrollWidth <= innerWidth")
         expect(student.locator("#portal-homework")).to_contain_text("Упражнение 7")
+        student.get_by_label("Канал напоминаний").select_option("sms")
         student.get_by_label("Номер телефона с кодом страны").fill("+79991234567")
         student.get_by_role("button", name="Получить код").click()
-        expect(student.get_by_label("Код из SMS")).to_be_visible()
+        expect(student.get_by_label("Код из сообщения")).to_be_visible()
         code = messages[-1][1].split()[-1]
-        student.get_by_label("Код из SMS").fill(code)
+        student.get_by_label("Код из сообщения").fill(code)
         student.get_by_role("button", name="Подтвердить номер").click()
         expect(student.locator("#phone-status")).to_have_text("Подтверждён +79991234567")
 
@@ -110,7 +115,30 @@ def main():
         student.get_by_label("Пароль ученика").fill(PASSWORD)
         student.get_by_role("button", name="Войти").click()
         expect(student.get_by_role("heading", name="Анна", exact=True)).to_be_visible()
+        teacher.get_by_role("button", name="Ученик", exact=True).click()
+        teacher.get_by_label("Выберите ученика").select_option(label="Анна (anna)")
+        teacher.get_by_role("button", name="Сохранить", exact=True).click()
+        teacher.get_by_role("button", name="Ученик", exact=True).click()
+        teacher.get_by_role("button", name="Карточка ученика", exact=True).click()
+        teacher.get_by_label("Предмет", exact=True).fill("Алгебра")
+        teacher.get_by_role("button", name="Сохранить", exact=True).click()
+        teacher.get_by_role("button", name="Занятия", exact=True).click()
+        teacher.get_by_label("Тема нового занятия").fill("Линейные уравнения")
+        teacher.get_by_role("button", name="Создать занятие").click()
+        expect(teacher.locator("#board-title")).to_have_text("Линейные уравнения")
+        teacher.get_by_role("button", name="Домашнее задание", exact=True).click()
+        teacher.get_by_role("button", name="Новое задание").click()
+        teacher.get_by_label("Что сделать").fill("Решить уравнение")
+        teacher.get_by_label("Срок сдачи по местному времени").fill(due)
+        teacher.get_by_role("button", name="Сохранить задание").click()
+        expect(teacher.locator("#homework-list")).to_contain_text("Решить уравнение")
+        student.reload()
+        student.locator("#portal-homework").get_by_role("link", name="Линейные уравнения").click()
+        expect(student.locator("#board-title")).to_have_text("Линейные уравнения")
+        student.get_by_role("button", name="Домашнее задание", exact=True).click()
+        expect(student.locator("#homework-list")).to_contain_text("Решить уравнение")
         assert not errors, errors
+        assert not live_http, live_http
         print("Chrome passed: roster, enrollment, portal, homework, phone verification, private notes and guest compatibility")
         browser.close()
 

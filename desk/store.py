@@ -8,7 +8,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .schema import DATABASE_VERSION, SCHOOL_SCHEMA
+from .assets import migrate_images
+from .schema import DATABASE_VERSION, MIGRATIONS, SCHOOL_SCHEMA
 
 SESSION_AGE = 30 * 86400
 
@@ -77,15 +78,19 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.connect() as db:
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, DATABASE_VERSION):
-                raise RuntimeError("Эта версия приложения не поддерживает формат базы.")
             db.execute("PRAGMA journal_mode=WAL")
-            if version == 0:
-                db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
-            if version < DATABASE_VERSION:
-                db.executescript(SCHOOL_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if not 0 <= version <= DATABASE_VERSION:
+                raise RuntimeError("Эта версия приложения не поддерживает формат базы.")
+            migrations = {1: SCHEMA, 2: SCHOOL_SCHEMA, **MIGRATIONS}
+            for target in range(version + 1, DATABASE_VERSION + 1):
+                for statement in migrations[target].split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+                if target == 3:
+                    migrate_images(db)
+                db.execute(f"PRAGMA user_version={target}")
             if db.execute("SELECT 1 FROM settings WHERE key='password'").fetchone():
                 return
             if password is None:
@@ -130,11 +135,23 @@ class Store:
         rows = db.execute("SELECT * FROM objects WHERE board=? AND value IS NOT NULL ORDER BY position", (board,))
         return [self.object_record(row) for row in rows]
 
+    @staticmethod
+    def board_root(db, board):
+        row = db.execute("SELECT board FROM lessons WHERE id=?", (board,)).fetchone()
+        return row["board"] if row else board
+
+    @staticmethod
+    def board_family(db, root):
+        return [root, *[row["id"] for row in db.execute(
+            "SELECT id FROM lessons WHERE board=? AND id!=?", (root, root),
+        )]]
+
     def delete_board(self, db, board):
-        db.execute("DELETE FROM operations WHERE board=?", (board,))
-        db.execute("DELETE FROM objects WHERE board=?", (board,))
-        db.execute("DELETE FROM settings WHERE key IN (?, ?)", ("view:" + board, "grid:" + board))
-        db.execute("DELETE FROM boards WHERE id=?", (board,))
+        for target in reversed(self.board_family(db, board)):
+            db.execute("DELETE FROM operations WHERE board=?", (target,))
+            db.execute("DELETE FROM objects WHERE board=?", (target,))
+            db.execute("DELETE FROM settings WHERE key IN (?, ?)", ("view:" + target, "grid:" + target))
+            db.execute("DELETE FROM boards WHERE id=?", (target,))
 
     def get_view(self, db, board):
         row = db.execute("SELECT value FROM settings WHERE key=?", ("view:" + board,)).fetchone()

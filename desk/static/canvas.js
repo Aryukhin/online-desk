@@ -3,6 +3,7 @@ const GRID = 28;
 const MIN_SCALE = 0.1;
 const MAX_SCALE = 5;
 const PALM_COOLDOWN_MS = 250;
+const MINIMAP_VISIBLE_MS = 1800;
 const SHAPES = new Set(["line", "arrow", "rect", "ellipse"]);
 
 export function uid() {
@@ -59,19 +60,21 @@ export class BoardCanvas {
     this.width = 4;
     this.fontSize = DEFAULT_FONT_SIZE;
     this.grid = "dots";
-    this.stylusOnly = false;
-    this.stylusManual = false;
     this.activePenId = null;
-    this.lastPenUp = 0;
+    this.penDetected = false;
+    this.lastPenUp = -Infinity;
     this.objects = new Map();
     this.previews = [];
-    this.cursors = [];
+    this.cursors = new Map();
     this.lasers = [];
     this.localLaser = null;
     this.imageCache = new Map();
+    this.boundsCache = new WeakMap();
+    this.minimap = document.getElementById("minimap");
     this.touchPointers = new Map();
     this.selection = new Set();
     this.space = false;
+    this.setNavigationGestures(false);
     this.setTool("pen");
     this.emitSelection();
     new ResizeObserver(() => this.resize()).observe(canvas);
@@ -82,15 +85,9 @@ export class BoardCanvas {
     canvas.addEventListener("pointerleave", () => this.callbacks.cursor?.(null));
     canvas.addEventListener("wheel", (event) => {
       event.preventDefault();
-      if (event.ctrlKey || event.metaKey || event.altKey) {
-        this.zoom(Math.exp(-Math.max(-120, Math.min(120, event.deltaY)) * 0.008), this.screen(event));
-      } else {
-        const unit = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? this.height : 1;
-        this.camera.x -= event.deltaX * unit;
-        this.camera.y -= event.deltaY * unit;
-        this.callbacks.cameraMoved?.();
-        this.drawSoon();
-      }
+      const unit = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? this.height : 1;
+      const delta = Math.max(-120, Math.min(120, event.deltaY * unit));
+      if (delta) this.zoom(Math.exp(-delta * 0.008), this.screen(event));
     }, { passive: false });
     canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   }
@@ -107,7 +104,7 @@ export class BoardCanvas {
   content(objects, previews, cursors = [], lasers = []) {
     this.objects = objects;
     this.previews = previews;
-    this.cursors = cursors;
+    this.updateCursors(cursors);
     this.lasers = lasers;
     let changed = false;
     for (const id of [...this.selection]) {
@@ -125,14 +122,15 @@ export class BoardCanvas {
     this.drawSoon();
   }
 
-  setStylusOnly(enabled, manual = true) {
-    this.stylusOnly = Boolean(enabled);
-    if (manual) this.stylusManual = true;
+  setNavigationGestures(enabled) {
+    this.navigationGestures = enabled;
+    this.canvas.toggleAttribute("data-navigation-gestures", enabled);
   }
 
   setTool(tool) {
     this.abort();
     this.tool = tool;
+    if (tool === "pen" || tool === "highlighter") this.inkTool = tool;
     this.canvas.dataset.tool = tool;
     if (tool !== "select") this.select([]);
   }
@@ -205,7 +203,7 @@ export class BoardCanvas {
     const scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, this.camera.scale * factor));
     this.camera = { x: point[0] - anchor[0] * scale, y: point[1] - anchor[1] * scale, scale };
     this.callbacks.zoomed?.(scale);
-    this.callbacks.cameraMoved?.();
+    this.cameraMoved();
     this.drawSoon();
   }
 
@@ -214,7 +212,7 @@ export class BoardCanvas {
     if (!boxes.length) {
       this.camera = { x: 0, y: 0, scale: 1 };
       this.callbacks.zoomed?.(1);
-      this.callbacks.cameraMoved?.();
+      this.cameraMoved();
       this.drawSoon();
       return;
     }
@@ -234,8 +232,17 @@ export class BoardCanvas {
       scale,
     };
     this.callbacks.zoomed?.(scale);
-    this.callbacks.cameraMoved?.();
+    this.cameraMoved();
     this.drawSoon();
+  }
+
+  cameraMoved() {
+    if (this.minimap) {
+      this.minimap.hidden = false;
+      clearTimeout(this.minimapTimer);
+      this.minimapTimer = setTimeout(() => { this.minimap.hidden = true; }, MINIMAP_VISIBLE_MS);
+    }
+    this.callbacks.cameraMoved?.();
   }
 
   drawSoon() {
@@ -377,21 +384,33 @@ export class BoardCanvas {
     ctx.translate(x, y);
     ctx.scale(scale, scale);
 
+    const visible = this.getViewBox();
+    const viewport = [visible.left, visible.top, visible.right, visible.bottom];
+    const margin = 16 / scale;
+    const padded = [viewport[0] - margin, viewport[1] - margin, viewport[2] + margin, viewport[3] + margin];
     const movingIds = this.drag?.kind === "move" ? this.drag.ids : null;
     const erasedIds = this.drag?.kind === "eraser" ? this.drag.erased : null;
     for (const { id, value } of this.objects.values()) {
       const isErased = erasedIds?.has(id);
-      if (movingIds?.has(id)) {
+      if (this.drag?.kind === "endpoint" && this.drag.id === id) {
+        if (!boxesIntersect(padded, this.bounds(this.drag.value))) continue;
+        this.paint(ctx, this.drag.value);
+        this.selectionBox(ctx, this.drag.value, true);
+      } else if (movingIds?.has(id)) {
+        const [dx, dy] = this.drag.delta;
+        const [l, t, r, b] = this.bounds(value);
+        if (!boxesIntersect(padded, [l + dx, t + dy, r + dx, b + dy])) continue;
         ctx.save();
-        ctx.translate(...this.drag.delta);
+        ctx.translate(dx, dy);
         this.paint(ctx, value);
-        this.selectionBox(ctx, value, this.selection.size === 1 && value.type === "image");
+        this.selectionBox(ctx, value, this.selection.size === 1);
         ctx.restore();
       } else if (this.drag?.kind === "resize" && this.drag.id === id) {
         const previewVal = { ...value, w: this.drag.w, h: this.drag.h };
+        if (!boxesIntersect(padded, this.bounds(previewVal))) continue;
         this.paint(ctx, previewVal);
         this.selectionBox(ctx, previewVal, true);
-      } else {
+      } else if (boxesIntersect(padded, this.bounds(value))) {
         if (isErased) {
           ctx.save();
           ctx.globalAlpha = 0.25;
@@ -400,13 +419,13 @@ export class BoardCanvas {
         } else {
           this.paint(ctx, value);
           if (this.selection.has(id)) {
-            this.selectionBox(ctx, value, this.selection.size === 1 && value.type === "image");
+            this.selectionBox(ctx, value, this.selection.size === 1);
           }
         }
       }
     }
     for (const { id, value } of this.previews) {
-      if (!this.objects.has(id)) this.paint(ctx, value);
+      if (!this.objects.has(id) && boxesIntersect(padded, this.bounds(value))) this.paint(ctx, value);
     }
     if (this.drag?.kind === "stroke" || this.drag?.kind === "shape") {
       this.paint(ctx, this.drag.value);
@@ -436,13 +455,78 @@ export class BoardCanvas {
         this.localLaser = null;
       }
     }
-    for (const cursor of this.cursors) this.paintCursor(ctx, cursor);
+    for (const [id, cursor] of this.cursors) {
+      if (cursor.hideAt && performance.now() >= cursor.hideAt) {
+        this.cursors.delete(id);
+        continue;
+      }
+      if (cursor.hideAt) this.drawSoon();
+      if (distance(cursor.point, cursor.target) * scale > 0.3) {
+        cursor.point = cursor.point.map((point, index) => point + (cursor.target[index] - point) * 0.4);
+        this.drawSoon();
+      }
+      this.paintCursor(ctx, cursor);
+    }
+    this.pruneImages(viewport);
+    const previous = this.minimapView;
+    if (this.minimap && !this.minimap.hidden && (
+      this.minimapObjects !== this.objects || !previous || viewport.some((coord, i) => coord !== previous[i])
+    )) {
+      this.minimapObjects = this.objects;
+      this.minimapView = viewport;
+      this.drawMinimap(viewport);
+    }
+  }
+
+  drawMinimap(viewport) {
+    if (!this.minimap) return;
+    const ctx = this.minimap.getContext("2d");
+    const { width, height } = this.minimap;
+    const extent = [...viewport];
+    for (const { value } of this.objects.values()) {
+      const box = this.bounds(value);
+      extent[0] = Math.min(extent[0], box[0]);
+      extent[1] = Math.min(extent[1], box[1]);
+      extent[2] = Math.max(extent[2], box[2]);
+      extent[3] = Math.max(extent[3], box[3]);
+    }
+    const scale = Math.min((width - 16) / (extent[2] - extent[0]), (height - 16) / (extent[3] - extent[1]));
+    const x = (width - (extent[2] - extent[0]) * scale) / 2 - extent[0] * scale;
+    const y = (height - (extent[3] - extent[1]) * scale) / 2 - extent[1] * scale;
+    const rectangle = ([l, t, r, b]) => [x + l * scale, y + t * scale,
+      Math.max(2, (r - l) * scale), Math.max(2, (b - t) * scale)];
+    ctx.clearRect(0, 0, width, height);
+    for (const { value } of this.objects.values()) {
+      ctx.fillStyle = value.type === "image" ? "#8fafd9" : (value.color || "#345275");
+      ctx.fillRect(...rectangle(this.bounds(value)));
+    }
+    ctx.strokeStyle = "#275fe5";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(...rectangle(viewport));
+  }
+
+  updateCursors(cursors) {
+    const seen = new Set();
+    for (const [index, cursor] of cursors.entries()) {
+      const key = cursor.id || cursor.role + index;
+      seen.add(key);
+      const prior = this.cursors.get(key);
+      if (!prior || distance(prior.target, cursor.point) > 120 / this.camera.scale) {
+        this.cursors.set(key, { ...cursor, target: cursor.point });
+      } else {
+        prior.hideAt = null;
+        prior.target = cursor.point;
+      }
+    }
+    for (const [key, cursor] of this.cursors) {
+      if (!seen.has(key) && !cursor.hideAt) cursor.hideAt = performance.now() + 120;
+    }
   }
 
   paint(ctx, value) {
     ctx.save();
     if (value.type === "image") {
-      const img = this.getImage(value.src);
+      const img = this.getImage(value).image;
       if (img.complete && img.naturalWidth > 0) {
         ctx.drawImage(img, value.x, value.y, value.w, value.h);
       } else {
@@ -610,18 +694,65 @@ export class BoardCanvas {
     ctx.restore();
   }
 
-  getImage(src) {
-    let img = this.imageCache.get(src);
-    if (!img) {
-      img = new Image();
-      img.onload = () => this.drawSoon();
-      img.src = src;
-      this.imageCache.set(src, img);
+  getImage(value) {
+    const key = value.asset || value.src;
+    let entry = this.imageCache.get(key);
+    if (entry) return entry;
+    const image = new Image();
+    entry = { image };
+    this.imageCache.set(key, entry);
+    entry.ready = (async () => {
+      let source = value.src;
+      if (value.asset) {
+        const blob = await this.callbacks.asset(value.asset);
+        if (this.imageCache.get(key) !== entry) return;
+        source = entry.url = URL.createObjectURL(blob);
+      }
+      image.src = source;
+      await image.decode();
+      this.drawSoon();
+    })().catch(() => { entry.failed = true; });
+    return entry;
+  }
+
+  retryImages() {
+    for (const [key, entry] of this.imageCache) if (entry.failed) this.releaseImage(key);
+    this.drawSoon();
+  }
+
+  releaseImage(key) {
+    const entry = this.imageCache.get(key);
+    if (!entry) return;
+    this.imageCache.delete(key);
+    entry.image.removeAttribute("src");
+    if (entry.url) URL.revokeObjectURL(entry.url);
+  }
+
+  pruneImages(viewport) {
+    if (!this.imageCache.size || this.exporting) return;
+    const [left, top, right, bottom] = viewport;
+    const width = right - left;
+    const height = bottom - top;
+    const nearby = [left - width, top - height, right + width, bottom + height];
+    const visible = new Set();
+    for (const { id, value } of this.objects.values()) {
+      if (value.type === "image" && (this.drag?.ids?.has(id) || this.drag?.id === id || boxesIntersect(nearby, this.bounds(value)))) {
+        visible.add(value.asset || value.src);
+      }
     }
-    return img;
+    for (const key of this.imageCache.keys()) if (!visible.has(key)) this.releaseImage(key);
   }
 
   bounds(value) {
+    let box = this.boundsCache.get(value);
+    if (!box || value === this.drag?.value) {
+      box = this.measureBounds(value);
+      if (value !== this.drag?.value) this.boundsCache.set(value, box);
+    }
+    return box;
+  }
+
+  measureBounds(value) {
     if (value.type === "image") {
       return [value.x, value.y, value.x + value.w, value.y + value.h];
     }
@@ -652,7 +783,7 @@ export class BoardCanvas {
     return [left - value.width / 2, top - value.width / 2, right + value.width / 2, bottom + value.width / 2];
   }
 
-  selectionBox(ctx, value, showResize = false) {
+  selectionBox(ctx, value, showHandles = false) {
     const pad = 5 / this.camera.scale;
     const [left, top, right, bottom] = this.bounds(value);
     ctx.save();
@@ -660,14 +791,35 @@ export class BoardCanvas {
     ctx.strokeStyle = "#275fe5";
     ctx.setLineDash([4 / this.camera.scale, 3 / this.camera.scale]);
     ctx.strokeRect(left - pad, top - pad, right - left + pad * 2, bottom - top + pad * 2);
-    if (showResize) {
+    if (showHandles && value.type === "image") {
       ctx.setLineDash([]);
       const hs = 10 / this.camera.scale;
       ctx.fillStyle = "#fff";
       ctx.fillRect(right + pad - hs / 2, bottom + pad - hs / 2, hs, hs);
       ctx.strokeRect(right + pad - hs / 2, bottom + pad - hs / 2, hs, hs);
     }
+    if (showHandles && value.type === "shape" && (value.shape === "line" || value.shape === "arrow")) {
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#fff";
+      for (const [x, y] of [[value.x1, value.y1], [value.x2, value.y2]]) {
+        ctx.beginPath();
+        ctx.arc(x, y, 5 / this.camera.scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
     ctx.restore();
+  }
+
+  hitLineEndpoint(point) {
+    if (this.selection.size !== 1) return null;
+    const item = this.objects.get(this.selection.values().next().value);
+    const value = item?.value;
+    if (value?.type !== "shape" || (value.shape !== "line" && value.shape !== "arrow")) return null;
+    const first = distance(point, [value.x1, value.y1]);
+    const second = distance(point, [value.x2, value.y2]);
+    if (Math.min(first, second) > 11 / this.camera.scale) return null;
+    return { item, moving: first <= second ? 1 : 2 };
   }
 
   hitResizeHandle(point) {
@@ -715,9 +867,10 @@ export class BoardCanvas {
       segmentDistance(point, value.points[index - 1] || p, p) <= tolerance + value.width / 2);
   }
 
-  hit(point, extraTolerance = 7) {
+  hit(point, extraTolerance = 7, excludeImages = false) {
     const tolerance = extraTolerance / this.camera.scale;
-    return [...this.objects.values()].reverse().find(({ value }) => this.hitObject(value, point, tolerance));
+    return [...this.objects.values()].reverse().find(({ value }) =>
+      (!excludeImages || value.type !== "image") && this.hitObject(value, point, tolerance));
   }
 
   constrainShape(shape, x1, y1, x2, y2, shift) {
@@ -735,18 +888,55 @@ export class BoardCanvas {
   }
 
   effectiveTool(event) {
-    if (event.pointerType === "pen" && (event.button === 5 || (event.buttons & 32))) return "eraser";
+    if (event.pointerType === "pen") {
+      if (event.button === 5 || (event.buttons & 32)) return "eraser";
+      if (this.tool === "select" || this.tool === "hand") return this.inkTool;
+    }
     return this.tool;
+  }
+
+  beginPan(pointer, input, start) {
+    this.drag = { kind: "pan", input, pointer, start, camera: { ...this.camera } };
+    this.canvas.dataset.dragging = "";
+  }
+
+  beginMove(pointer, input, start) {
+    this.drag = {
+      kind: "move", input, pointer, start, delta: [0, 0],
+      ids: new Set(this.selection),
+      items: [...this.selection].map((id) => this.objects.get(id)).filter(Boolean),
+    };
+    this.canvas.dataset.dragging = "";
+  }
+
+  beginResize(item, pointer, input) {
+    const { w, h } = item.value;
+    this.drag = { kind: "resize", input, pointer, id: item.id, item, ratio: w / h, w, h };
+  }
+
+  beginNavigation(pointer, input, point, world) {
+    const resizeItem = this.hitResizeHandle(world);
+    if (resizeItem) {
+      this.beginResize(resizeItem, pointer, input);
+      return;
+    }
+    const image = [...this.objects.values()].reverse().find(({ value }) =>
+      value.type === "image" && this.hitObject(value, world, 0));
+    this.select(image ? [image.id] : []);
+    if (image) this.beginMove(pointer, input, world);
+    else this.beginPan(pointer, input, point);
   }
 
   down(event) {
     if (event.button !== 0 && event.button !== 1 && event.button !== 5) return;
     const pType = event.pointerType || "mouse";
+    if (this.activePenId !== null && pType !== "pen") return;
+    if (pType !== "pen" && this.drag && this.drag.input !== pType) return;
     const point = this.screen(event);
 
     // Palm rejection: ignore touch events while Apple Pencil / stylus is active or just lifted
     if (pType === "touch") {
-      if (this.activePenId !== null || performance.now() - this.lastPenUp < PALM_COOLDOWN_MS) return;
+      if (performance.now() - this.lastPenUp < PALM_COOLDOWN_MS) return;
       this.touchPointers.set(event.pointerId, point);
       this.canvas.setPointerCapture(event.pointerId);
       if (this.touchPointers.size >= 2) {
@@ -759,20 +949,16 @@ export class BoardCanvas {
         };
         return;
       }
-      if (this.stylusOnly) {
-        this.drag = { kind: "pan", input: "touch", pointer: event.pointerId, start: point, camera: { ...this.camera } };
-        this.canvas.dataset.dragging = "";
-        return;
-      }
     } else if (pType === "pen") {
-      if (!this.stylusManual && !this.stylusOnly) {
-        this.stylusOnly = true;
-        this.callbacks.stylusDetected?.();
-      }
-      if (this.drag?.input === "touch") {
+      this.penDetected = true;
+      if (this.drag?.kind === "stroke" && this.drag.input === "pen") {
+        const previous = this.drag;
+        this.drag = null;
+        this.commitStroke(previous);
+      } else if (this.drag) {
         this.abort();
-        this.touchPointers.clear();
       }
+      this.touchPointers.clear();
       this.activePenId = event.pointerId;
       this.canvas.setPointerCapture(event.pointerId);
     } else {
@@ -783,9 +969,13 @@ export class BoardCanvas {
     const pointer = event.pointerId;
     const tool = this.effectiveTool(event);
 
-    if (tool === "hand" || this.space || event.button === 1) {
-      this.drag = { kind: "pan", input: pType, pointer, start: point, camera: { ...this.camera } };
-      this.canvas.dataset.dragging = "";
+    if (this.space || event.button === 1) {
+      this.beginPan(pointer, pType, point);
+    } else if ((pType === "touch" && tool !== "select" && (this.penDetected || this.navigationGestures)) ||
+        (pType === "mouse" && this.navigationGestures && (tool === "pen" || tool === "highlighter"))) {
+      this.beginNavigation(pointer, pType, point, world);
+    } else if (tool === "hand") {
+      this.beginPan(pointer, pType, point);
     } else if (tool === "pen" || tool === "highlighter") {
       const id = uid();
       const isHi = tool === "highlighter";
@@ -809,7 +999,7 @@ export class BoardCanvas {
       this.callbacks.preview?.(id, val);
     } else if (tool === "eraser") {
       const erased = new Set();
-      const hit = this.hit(world, 12);
+      const hit = this.hit(world, 12, true);
       if (hit) erased.add(hit.id);
       this.drag = { kind: "eraser", input: pType, pointer, erased, current: world };
     } else if (tool === "laser") {
@@ -817,13 +1007,13 @@ export class BoardCanvas {
       this.drag = { kind: "laser", input: pType, pointer, points: this.localLaser.points };
       this.callbacks.laser?.(this.localLaser.points);
     } else if (tool === "select") {
+      const endpoint = this.hitLineEndpoint(world);
       const resizeItem = this.hitResizeHandle(world);
-      if (resizeItem) {
-        this.drag = {
-          kind: "resize", input: pType, pointer, id: resizeItem.id,
-          item: resizeItem, ratio: resizeItem.value.w / resizeItem.value.h,
-          w: resizeItem.value.w, h: resizeItem.value.h,
-        };
+      if (endpoint) {
+        this.drag = { kind: "endpoint", input: pType, pointer, id: endpoint.item.id,
+          item: endpoint.item, moving: endpoint.moving, value: { ...endpoint.item.value } };
+      } else if (resizeItem) {
+        this.beginResize(resizeItem, pointer, pType);
       } else {
         const item = this.hit(world);
         if (item) {
@@ -835,14 +1025,7 @@ export class BoardCanvas {
           } else if (!this.selection.has(item.id)) {
             this.select([item.id]);
           }
-          if (this.selection.size) {
-            this.drag = {
-              kind: "move", input: pType, pointer,
-              ids: new Set(this.selection),
-              items: [...this.selection].map((id) => this.objects.get(id)).filter(Boolean),
-              start: world, delta: [0, 0],
-            };
-          }
+          if (this.selection.size) this.beginMove(pointer, pType, world);
         } else {
           if (!event.shiftKey) this.select([]);
           this.drag = { kind: "marquee", input: pType, pointer, start: world, current: world, additive: event.shiftKey };
@@ -873,16 +1056,26 @@ export class BoardCanvas {
       const scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, drag.scale * distance(a, b) / drag.gap));
       this.camera = { x: center[0] - drag.anchor[0] * scale, y: center[1] - drag.anchor[1] * scale, scale };
       this.callbacks.zoomed?.(scale);
-      this.callbacks.cameraMoved?.();
+      this.cameraMoved();
     } else if (drag.pointer !== event.pointerId) {
       return;
     } else if (drag.kind === "pan") {
-      this.camera.x = drag.camera.x + point[0] - drag.start[0];
-      this.camera.y = drag.camera.y + point[1] - drag.start[1];
-      this.callbacks.cameraMoved?.();
+      const x = drag.camera.x + point[0] - drag.start[0];
+      const y = drag.camera.y + point[1] - drag.start[1];
+      if (x !== this.camera.x || y !== this.camera.y) {
+        this.camera.x = x;
+        this.camera.y = y;
+        this.cameraMoved();
+      }
     } else if (drag.kind === "move") {
       const w = this.world(point);
       drag.delta = [round(w[0] - drag.start[0]), round(w[1] - drag.start[1])];
+    } else if (drag.kind === "endpoint") {
+      const anchor = drag.moving === 1 ? 2 : 1;
+      const [x, y] = this.constrainShape(drag.value.shape,
+        drag.value["x" + anchor], drag.value["y" + anchor], ...this.world(point), event.shiftKey);
+      drag.value["x" + drag.moving] = x;
+      drag.value["y" + drag.moving] = y;
     } else if (drag.kind === "resize") {
       const w = this.world(point);
       const newW = Math.max(32, round(w[0] - drag.item.value.x));
@@ -903,7 +1096,7 @@ export class BoardCanvas {
     } else if (drag.kind === "eraser") {
       const w = this.world(point);
       drag.current = w;
-      const hit = this.hit(w, 12);
+      const hit = this.hit(w, 12, true);
       if (hit) drag.erased.add(hit.id);
     } else if (drag.kind === "laser") {
       const w = this.world(point);
@@ -955,8 +1148,7 @@ export class BoardCanvas {
     delete this.canvas.dataset.dragging;
 
     if (drag.kind === "stroke") {
-      this.callbacks.clearPreview?.(drag.id, false);
-      this.callbacks.put?.(drag.id, null, drag.value);
+      this.commitStroke(drag);
     } else if (drag.kind === "shape") {
       this.callbacks.clearPreview?.(drag.id, false);
       if (distance([drag.value.x1, drag.value.y1], [drag.value.x2, drag.value.y2]) * this.camera.scale >= 3) {
@@ -994,6 +1186,11 @@ export class BoardCanvas {
       }));
       if (moved.length === 1) this.callbacks.put?.(moved[0].id, moved[0].expected, moved[0].value);
       else if (moved.length > 1) this.callbacks.putMany?.(moved);
+    } else if (drag.kind === "endpoint") {
+      const original = drag.item.value;
+      if (["x1", "y1", "x2", "y2"].some((key) => original[key] !== drag.value[key])) {
+        this.callbacks.put?.(drag.id, drag.item.revision, drag.value);
+      }
     } else if (drag.kind === "resize") {
       const orig = drag.item.value;
       if (Math.abs(drag.w - orig.w) >= 2 || Math.abs(drag.h - orig.h) >= 2) {
@@ -1001,6 +1198,11 @@ export class BoardCanvas {
       }
     }
     this.drawSoon();
+  }
+
+  commitStroke(drag) {
+    this.callbacks.clearPreview?.(drag.id, false);
+    this.callbacks.put?.(drag.id, null, drag.value);
   }
 
   translateObject(original, dx, dy) {
@@ -1024,12 +1226,24 @@ export class BoardCanvas {
   }
 
   cancelPointer(event) {
-    if (event.pointerType === "pen" && this.activePenId === event.pointerId) {
+    if (this.activePenId === event.pointerId) {
       this.activePenId = null;
       this.lastPenUp = performance.now();
     }
-    this.touchPointers.delete(event.pointerId);
-    if (this.drag?.pointer === event.pointerId || this.drag?.kind === "pinch") this.abort();
+    const wasTouch = this.touchPointers.delete(event.pointerId);
+    if (this.drag?.pointer === event.pointerId) {
+      const drag = this.drag;
+      if (drag.input === "pen" && drag.kind === "stroke" && drag.value.points.length > 1) {
+        this.drag = null;
+        delete this.canvas.dataset.dragging;
+        this.commitStroke(drag);
+        this.drawSoon();
+      } else {
+        this.abort();
+      }
+    } else if (wasTouch && this.drag?.kind === "pinch" && this.touchPointers.size < 2) {
+      this.abort();
+    }
   }
 
   abort() {
@@ -1061,7 +1275,19 @@ export class BoardCanvas {
     this.drawBackground(ctx, out.width, out.height, cam);
     ctx.translate(cam.x, cam.y);
     ctx.scale(scale, scale);
-    for (const { value } of this.objects.values()) this.paint(ctx, value);
+    this.exporting = true;
+    try {
+      for (const { value } of this.objects.values()) {
+        const key = value.asset || value.src;
+        const temporary = value.type === "image" && !this.imageCache.has(key);
+        if (value.type === "image") await this.getImage(value).ready;
+        this.paint(ctx, value);
+        if (temporary) this.releaseImage(key);
+      }
+    } finally {
+      this.exporting = false;
+      this.drawSoon();
+    }
     return new Promise((resolve) => out.toBlob(resolve, "image/png"));
   }
 }

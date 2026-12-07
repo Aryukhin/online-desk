@@ -2,9 +2,19 @@ services:
   app:
     build: .
     restart: unless-stopped
-    environment:
+    environment: &notifications
       DESK_SMS_API_ID: "${DESK_SMS_API_ID:-}"
       DESK_SMS_SENDER: "${DESK_SMS_SENDER:-}"
+      DESK_DOMAIN: "${DESK_DOMAIN:?Set DESK_DOMAIN in .env}"
+      DESK_PUBLIC_URL: "${DESK_PUBLIC_URL:-}"
+      DESK_TELEGRAM_BOT_TOKEN: "${DESK_TELEGRAM_BOT_TOKEN:-}"
+      DESK_TELEGRAM_BOT_NAME: "${DESK_TELEGRAM_BOT_NAME:-}"
+      DESK_WHATSAPP_TOKEN: "${DESK_WHATSAPP_TOKEN:-}"
+      DESK_WHATSAPP_PHONE_ID: "${DESK_WHATSAPP_PHONE_ID:-}"
+      DESK_WHATSAPP_CODE_TEMPLATE: "${DESK_WHATSAPP_CODE_TEMPLATE:-}"
+      DESK_WHATSAPP_REMINDER_TEMPLATE: "${DESK_WHATSAPP_REMINDER_TEMPLATE:-}"
+      DESK_WHATSAPP_LANGUAGE: "${DESK_WHATSAPP_LANGUAGE:-ru}"
+      DESK_WHATSAPP_API_VERSION: "${DESK_WHATSAPP_API_VERSION:-v27.0}"
     volumes:
       - desk-data:/data
     healthcheck:
@@ -20,9 +30,7 @@ services:
     depends_on:
       app:
         condition: service_healthy
-    environment:
-      DESK_SMS_API_ID: "${DESK_SMS_API_ID:-}"
-      DESK_SMS_SENDER: "${DESK_SMS_SENDER:-}"
+    environment: *notifications
     volumes:
       - desk-data:/data
     command: ["python", "-m", "desk", "reminders", "--loop"]

@@ -3,6 +3,7 @@ import secrets
 import threading
 import time
 import uuid
+from datetime import date
 
 from .protocol import TOKEN, ApiError, is_uuid, require, text_field
 from .sms import SmsError
@@ -26,17 +27,19 @@ def student_session(db, student):
 
 
 class School:
-    def __init__(self, app, send_sms):
+    def __init__(self, app, send_sms, messengers):
         self.app = app
         self.store = app.store
         self.send_sms = send_sms
+        self.messengers = messengers
         self.login_lock = threading.Lock()
         self.failures = []
         self.empty_password = password_record(secrets.token_urlsafe(24))
 
     def student(self, db, request):
         row = db.execute(
-            """SELECT s.id,s.name,s.username,s.phone FROM student_sessions a JOIN students s ON s.id=a.student
+            """SELECT s.id,s.name,s.username,s.phone,s.reminder_channel,s.whatsapp_phone,
+                      s.telegram_chat IS NOT NULL AS telegram_linked FROM student_sessions a JOIN students s ON s.id=a.student
                WHERE a.token=? AND a.expires>?""",
             (self.app.session_key(request, STUDENT_COOKIE), int(time.time())),
         ).fetchone()
@@ -51,8 +54,13 @@ class School:
             return self.account(request, path.rsplit("/", 1)[1])
         if path == "/api/student" and method == "GET":
             return self.portal(request)
+        if path == "/api/student/notifications" and method == "POST":
+            return self.notifications(request)
         if path in ("/api/student/phone/start", "/api/student/phone/confirm", "/api/student/phone/remove") and method == "POST":
             return self.phone(request, path.rsplit("/", 1)[1])
+        profile = re.fullmatch(r"/api/students/([^/]+)/profile", path)
+        if profile and is_uuid(profile[1]) and method in ("GET", "POST"):
+            return self.profile(request, profile[1], method)
         match = re.fullmatch(r"/api/students/([^/]+)/enrollment", path)
         if match and is_uuid(match[1]) and method == "POST":
             return self.enrollment(request, match[1])
@@ -81,6 +89,27 @@ class School:
             if result.rowcount == 0:
                 raise ApiError(409, "Этот логин уже занят.")
         return self.app.json({"id": student}, 201)
+
+    def profile(self, request, student, method):
+        with self.store.connect() as db:
+            self.app.teacher(db, request)
+            row = db.execute("SELECT name FROM students WHERE id=?", (student,)).fetchone()
+            if row is None:
+                raise ApiError(404, "Ученик не найден.")
+            fields = {"subject": 120, "level": 120, "goals": 2000, "notes": 4000}
+            if method == "GET":
+                saved = db.execute("SELECT subject,level,goals,notes FROM student_profiles WHERE student=?", (student,)).fetchone()
+                return self.app.json({"name": row["name"], **(dict(saved) if saved else dict.fromkeys(fields, ""))})
+            data = self.app.body(request)
+            require(text_field(data.get("name"), 100), "Укажите имя ученика.")
+            require(all(text_field(data.get(key), limit, allow_empty=True) for key, limit in fields.items()))
+            db.execute("UPDATE students SET name=? WHERE id=?", (data["name"].strip(), student))
+            db.execute(
+                """INSERT INTO student_profiles VALUES (?,?,?,?,?) ON CONFLICT(student) DO UPDATE SET
+                   subject=excluded.subject,level=excluded.level,goals=excluded.goals,notes=excluded.notes""",
+                (student, *(data[key].strip() for key in fields)),
+            )
+        return self.app.json({})
 
     def enrollment(self, request, student):
         self.app.body(request)
@@ -151,38 +180,81 @@ class School:
                    WHERE a.student=? ORDER BY b.updated DESC,b.id""", (student["id"],),
             ).fetchall()
             homework = db.execute(
-                """SELECT h.id,h.board,h.text,h.due,b.title FROM homework h
-                   JOIN board_students a ON a.board=h.board AND a.student=h.student JOIN boards b ON b.id=h.board
+                """SELECT h.id,h.board,h.text,h.due,h.completed,h.lesson,l.day,
+                          COALESCE(lesson_board.title,b.title) AS title
+                   FROM homework h JOIN board_students a ON a.board=h.board AND a.student=h.student
+                   JOIN boards b ON b.id=h.board LEFT JOIN lessons l ON l.id=h.lesson
+                   LEFT JOIN boards lesson_board ON lesson_board.id=l.id
                    WHERE h.student=? ORDER BY h.due>=? DESC, ABS(h.due-?)""",
                 (student["id"], int(time.time()), int(time.time())),
             ).fetchall()
             return self.app.json({
                 "student": dict(student), "boards": [dict(row) for row in boards],
                 "homework": [dict(row) for row in homework], "sms": self.send_sms is not None,
+                "channels": {
+                    "sms": self.send_sms is not None, "telegram": self.messengers.telegram is not None,
+                    "whatsapp": self.messengers.whatsapp is not None,
+                },
             })
 
     def board(self, request, method, board_id, action):
         data = self.app.body(request) if method == "POST" else {}
         evict = None
+        family = ()
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE" if method == "POST" else "BEGIN")
             board, actor = self.app.access(db, request, board_id)
             teacher = actor.startswith("teacher:")
-            if not teacher and (action != "homework" or method != "GET" or not actor.startswith("student:")):
+            can_read = method == "GET" and (action == "lessons" or
+                (action == "homework" and actor.startswith("student:")))
+            if not teacher and not can_read:
                 raise ApiError(403, "Это действие доступно преподавателю.")
             assigned = db.execute(
                 """SELECT s.id,s.name FROM board_students a JOIN students s ON s.id=a.student WHERE a.board=?""",
-                (board_id,),
+                (board["root"],),
             ).fetchone()
-            if action == "assignment":
-                response, evict = self.assignment(db, board, assigned, method, data)
+            if action == "lessons":
+                response = self.lessons(db, board, method, data)
+            elif action == "assignment":
+                response, evict = self.assignment(db, {"id": board["root"]}, assigned, method, data)
+                if evict is not None:
+                    family = self.store.board_family(db, board["root"])
             elif action == "notes":
                 response = self.notes(db, board, method, data)
             else:
                 response = self.homework(db, board, assigned, teacher, method, data)
         if evict is not None:
-            self.app.evict_students(board_id, evict[0])
+            for member in family:
+                self.app.evict_students(member, evict[0])
         return response
+
+    def lessons(self, db, board, method, data):
+        root = board["root"]
+        if method == "GET":
+            rows = db.execute(
+                """SELECT l.id,CASE WHEN l.id!=l.board THEN l.day END AS day,
+                          CASE WHEN l.id=l.board THEN 'Предыдущие материалы' ELSE b.title END AS title
+                   FROM lessons l JOIN boards b ON b.id=l.id WHERE l.board=? ORDER BY l.created DESC,l.id""",
+                (root,),
+            ).fetchall()
+            return self.app.json({"root": root, "lessons": [dict(row) for row in rows] or
+                                  [{"id": root, "title": board["title"], "day": None}]})
+        title, day = data.get("title"), data.get("day")
+        require(text_field(title, 100), "Укажите тему занятия.")
+        require(isinstance(day, str) and len(day) == 10, "Укажите дату занятия.")
+        try:
+            require(date.fromisoformat(day).isoformat() == day, "Укажите дату занятия.")
+        except ValueError:
+            raise ApiError(400, "Укажите дату занятия.") from None
+        if not db.execute("SELECT 1 FROM lessons WHERE id=?", (root,)).fetchone():
+            db.execute("INSERT INTO lessons VALUES (?,?,?,0)", (root, root, day))
+        lesson = str(uuid.uuid4())
+        now = int(time.time() * 1000)
+        db.execute("INSERT INTO boards VALUES (?,?,?,?)", (lesson, title.strip(), board["invite"], now))
+        latest = db.execute("SELECT MAX(created) FROM lessons WHERE board=?", (root,)).fetchone()[0]
+        db.execute("INSERT INTO lessons VALUES (?,?,?,?)", (lesson, root, day, max(now, latest + 1)))
+        db.execute("UPDATE boards SET updated=? WHERE id=?", (now, root))
+        return self.app.json({"id": lesson}, 201)
 
     def assignment(self, db, board, assigned, method, data):
         if method == "GET":
@@ -220,12 +292,16 @@ class School:
         return self.app.json({"text": text, "revision": revision})
 
     def homework(self, db, board, assigned, teacher, method, data):
+        root, current = board["root"], board["id"]
+        lesson = current if db.execute("SELECT 1 FROM lessons WHERE id=?", (current,)).fetchone() else None
+        scope = "board=? AND student=? AND (lesson IS ? OR (lesson IS NULL AND board=?))"
+        params = (root, assigned["id"], lesson, current) if assigned else None
         if method == "GET":
             tasks = []
             if assigned:
                 rows = db.execute(
-                    "SELECT id,text,due,reminder FROM homework WHERE board=? AND student=? ORDER BY due DESC,id",
-                    (board["id"], assigned["id"]),
+                    f"SELECT id,text,due,reminder,completed FROM homework WHERE {scope} ORDER BY due DESC,id",
+                    params,
                 )
                 tasks = [dict(row) for row in rows]
                 if not teacher:
@@ -236,6 +312,17 @@ class School:
             raise ApiError(409, "Сначала назначьте ученика на доску.")
         require(data.get("student") == assigned["id"], "Ученик на доске изменился. Откройте домашнее задание снова.")
         text, due, task = data.get("text"), data.get("due"), data.get("id")
+        action = data.get("action")
+        if action in ("delete", "complete", "reopen"):
+            require(is_uuid(task))
+            if action == "delete":
+                result = db.execute(f"DELETE FROM homework WHERE id=? AND {scope}", (task, *params))
+            else:
+                result = db.execute(f"UPDATE homework SET completed=? WHERE id=? AND {scope}",
+                                    (int(action == "complete"), task, *params))
+            if result.rowcount == 0:
+                raise ApiError(404, "Домашнее задание не найдено.")
+            return self.app.json({"id": task})
         require(text_field(text, 4000), "Укажите задание длиной до 4000 символов.")
         require(type(due) is int and int(time.time()) < due <= 253402300799, "Укажите будущий срок сдачи.")
         create = data.get("create", task is None)
@@ -243,39 +330,61 @@ class School:
         if create:
             task = task or str(uuid.uuid4())
             inserted = db.execute(
-                "INSERT INTO homework (id,board,student,text,due) VALUES (?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-                (task, board["id"], assigned["id"], text.strip(), due),
+                "INSERT INTO homework (id,board,student,text,due,lesson) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                (task, root, assigned["id"], text.strip(), due, lesson),
             )
             if inserted.rowcount == 0:
                 same = db.execute(
-                    "SELECT 1 FROM homework WHERE id=? AND board=? AND student=? AND text=? AND due=?",
-                    (task, board["id"], assigned["id"], text.strip(), due),
+                    f"SELECT 1 FROM homework WHERE id=? AND {scope} AND text=? AND due=?",
+                    (task, *params, text.strip(), due),
                 ).fetchone()
                 if not same:
                     raise ApiError(409, "Задание уже сохранено. Откройте список заданий снова.")
         else:
             require(task is not None)
             update = db.execute(
-                """UPDATE homework
+                f"""UPDATE homework
                    SET text=?, due=?,
                        reminder=CASE WHEN due!=? THEN 'pending' ELSE reminder END,
                        claim_at=CASE WHEN due!=? THEN NULL ELSE claim_at END
-                   WHERE id=? AND board=? AND student=?""",
-                (text.strip(), due, due, due, task, board["id"], assigned["id"]),
+                   WHERE id=? AND {scope}""",
+                (text.strip(), due, due, due, task, *params),
             )
             if update.rowcount == 0:
                 raise ApiError(404, "Домашнее задание не найдено.")
         return self.app.json({"id": task})
 
+    def notifications(self, request):
+        channel = self.app.body(request).get("channel")
+        require(channel in ("off", "telegram", "whatsapp", "sms"))
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            student = self.student(db, request)
+            db.execute("DELETE FROM telegram_enrollment WHERE student=?", (student["id"],))
+            db.execute("DELETE FROM phone_challenges WHERE student=?", (student["id"],))
+            if channel == "telegram":
+                provider = self.messengers.telegram
+                if provider is None:
+                    raise ApiError(503, "Telegram пока не настроен.")
+                if not student["telegram_linked"]:
+                    token = secrets.token_urlsafe(32)
+                    db.execute("INSERT INTO telegram_enrollment VALUES (?,?,?)",
+                               (student["id"], digest(token), int(time.time()) + 900))
+                    return self.app.json({"link": provider.link(token)})
+            elif (channel == "whatsapp" and not student["whatsapp_phone"]) or (channel == "sms" and not student["phone"]):
+                return self.app.json({"verification": True})
+            db.execute("UPDATE students SET reminder_channel=? WHERE id=?", (channel, student["id"]))
+        return self.app.json({})
+
     def phone(self, request, action):
         data = self.app.body(request)
         if action == "start":
-            return self.start_phone(request, data.get("phone"))
+            return self.start_phone(request, data.get("phone"), data.get("channel", "sms"))
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             student = self.student(db, request)
             if action == "remove":
-                db.execute("UPDATE students SET phone=NULL WHERE id=?", (student["id"],))
+                db.execute("UPDATE students SET phone=NULL,reminder_channel=CASE WHEN reminder_channel='sms' THEN 'off' ELSE reminder_channel END WHERE id=?", (student["id"],))
                 db.execute("DELETE FROM phone_challenges WHERE student=?", (student["id"],))
                 return self.app.json({})
             code = data.get("code")
@@ -285,13 +394,19 @@ class School:
             if row is None:
                 raise ApiError(410, "Код истёк или больше не действует. Запросите новый.")
             if check_password(code, row["secret"]):
-                db.execute("UPDATE students SET phone=? WHERE id=?", (row["phone"], student["id"]))
+                field = "whatsapp_phone" if row["channel"] == "whatsapp" else "phone"
+                db.execute(f"UPDATE students SET {field}=?,reminder_channel=? WHERE id=?",
+                           (row["phone"], row["channel"], student["id"]))
                 db.execute("DELETE FROM phone_challenges WHERE student=?", (student["id"],))
                 return self.app.json({"phone": row["phone"]})
             db.execute("UPDATE phone_challenges SET attempts=attempts-1 WHERE student=?", (student["id"],))
         raise ApiError(400, "Код не подошёл." if row["attempts"] > 1 else "Попытки исчерпаны. Запросите новый код.")
 
-    def start_phone(self, request, phone):
+    def start_phone(self, request, phone, channel):
+        require(channel in ("sms", "whatsapp"))
+        whatsapp = self.messengers.whatsapp
+        if (channel == "sms" and self.send_sms is None) or (channel == "whatsapp" and whatsapp is None):
+            raise ApiError(503, "Отправка кода пока не настроена.")
         require(isinstance(phone, str) and len(phone) <= 35, "Укажите номер с кодом страны.")
         phone = re.sub(r"[\s()-]", "", phone)
         require(PHONE.fullmatch(phone), "Укажите номер с кодом страны, например +79991234567.")
@@ -300,8 +415,6 @@ class School:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             student = self.student(db, request)["id"]
-            if self.send_sms is None:
-                raise ApiError(503, "Отправка SMS пока не настроена.")
             phone_hash = digest(phone)
             db.execute("DELETE FROM sms_requests WHERE sent_at<=?", (now - 3600,))
             count, attempts, last = db.execute(
@@ -314,15 +427,19 @@ class School:
             secret = password_record(code)
             db.execute("INSERT INTO sms_requests VALUES (?,?,?)", (student, phone_hash, now))
             db.execute(
-                """INSERT INTO phone_challenges VALUES (?,?,?,?,5) ON CONFLICT(student) DO UPDATE SET
-                   phone=excluded.phone,secret=excluded.secret,expires=excluded.expires,attempts=excluded.attempts""",
-                (student, phone, secret, now + CODE_AGE),
+                """INSERT INTO phone_challenges VALUES (?,?,?,?,5,?) ON CONFLICT(student) DO UPDATE SET
+                   phone=excluded.phone,secret=excluded.secret,expires=excluded.expires,
+                   attempts=excluded.attempts,channel=excluded.channel""",
+                (student, phone, secret, now + CODE_AGE, channel),
             )
         try:
-            self.send_sms(phone, f"Код подтверждения номера для онлайн-доски: {code}")
+            if channel == "whatsapp":
+                whatsapp.verify(phone, code)
+            else:
+                self.send_sms(phone, f"Код подтверждения номера для онлайн-доски: {code}")
         except SmsError as error:
             if not error.uncertain:
                 with self.store.connect() as db:
                     db.execute("DELETE FROM phone_challenges WHERE student=? AND secret=?", (student, secret))
-                raise ApiError(502, "Не удалось отправить SMS. Попробуйте позже.") from None
+                raise ApiError(502, "Не удалось отправить код. Попробуйте позже.") from None
         return self.app.json({"expiresIn": CODE_AGE})

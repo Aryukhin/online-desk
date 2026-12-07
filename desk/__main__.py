@@ -5,16 +5,10 @@ import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from socketserver import ThreadingMixIn
-from wsgiref.simple_server import WSGIServer, make_server
 
-from .sms import SmsRu, send_reminders
+from .messaging import Messengers, poll_telegram
+from .sms import SmsError, SmsRu, send_reminders
 from .store import Store
-from .web import create_app
-
-
-class LocalServer(ThreadingMixIn, WSGIServer):
-    daemon_threads = True
 
 
 def backup(source, target):
@@ -49,7 +43,7 @@ def main():
     save = commands.add_parser("backup")
     save.add_argument("target")
     commands.add_parser("password")
-    reminders = commands.add_parser("reminders", help="Отправить SMS о ближайших сроках сдачи")
+    reminders = commands.add_parser("reminders", help="Отправить напоминания о ближайших сроках сдачи")
     reminders.add_argument("--loop", action="store_true")
     args = parser.parse_args()
     path = os.environ.get("DESK_DB", "data/desk.sqlite3")
@@ -57,17 +51,23 @@ def main():
         print(backup(path, args.target))
     elif args.command == "reminders":
         provider = SmsRu.configured()
-        if provider is None:
-            parser.error("Для отправки напоминаний задайте DESK_SMS_API_ID.")
+        messengers = Messengers.configured()
+        if provider is None and not (messengers.telegram or messengers.whatsapp):
+            parser.error("Настройте хотя бы один канал напоминаний.")
         store = Store(path)
         try:
             while True:
-                count = send_reminders(store, provider)
+                if messengers.telegram:
+                    try:
+                        poll_telegram(store, messengers.telegram)
+                    except SmsError:
+                        print("Telegram временно недоступен.", flush=True)
+                count = send_reminders(store, provider, messengers=messengers)
                 if count or not args.loop:
-                    print(f"Принято SMS-провайдером: {count}", flush=True)
+                    print(f"Принято напоминаний — {count}", flush=True)
                 if not args.loop:
                     break
-                time.sleep(60)
+                time.sleep(5 if messengers.telegram else 60)
         except KeyboardInterrupt:
             pass
     elif args.command == "password":
@@ -85,12 +85,15 @@ def main():
     else:
         host = getattr(args, "host", "127.0.0.1")
         port = getattr(args, "port", 8000)
-        with make_server(host, port, create_app(), server_class=LocalServer) as server:
-            print(f"Доска доступна на http://{host}:{port}", flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+        import uvicorn
+
+        from .asgi import MAX_FRAME
+
+        uvicorn.run(
+            "desk.asgi:create_asgi", factory=True, host=host, port=port, workers=1,
+            ws="websockets-sansio", ws_max_size=MAX_FRAME, ws_ping_interval=4,
+            ws_ping_timeout=8, timeout_graceful_shutdown=5,
+        )
 
 
 if __name__ == "__main__":

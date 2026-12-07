@@ -9,18 +9,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
+from socketserver import ThreadingMixIn
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from desk.__main__ import LocalServer, backup
+from desk.__main__ import backup
 from desk.store import Store
 from desk.web import App
 
 PASSWORD = "fixture-password-for-desk"
 
 
-class TestServer(LocalServer):
+class TestServer(ThreadingMixIn, WSGIServer):
     daemon_threads = False
 
 
@@ -30,8 +31,8 @@ class QuietHandler(WSGIRequestHandler):
 
 
 @contextmanager
-def serve(path, password=None, send_sms=None):
-    with make_server("127.0.0.1", 0, App(Store(path, password), send_sms=send_sms), TestServer, QuietHandler) as server:
+def serve(path, password=None, send_sms=None, messengers=None):
+    with make_server("127.0.0.1", 0, App(Store(path, password), send_sms=send_sms, messengers=messengers), TestServer, QuietHandler) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -52,7 +53,8 @@ class Client:
         self.role = role
         self.actor = identity()
         self.connection = identity()
-        self.http = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.cookies = http.cookiejar.CookieJar()
+        self.http = build_opener(HTTPCookieProcessor(self.cookies))
 
     def call(self, path, payload=None):
         headers = {"X-Desk-Client": self.actor, "X-Desk-Connection": self.connection}
@@ -286,6 +288,15 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(redone["status"], "applied")
         self.assertEqual(self.sync()["objects"], [])
 
+    def test_image_upload_accepts_mime_parameters(self):
+        request = Request(self.base + self.path + "/assets", data=b"\x89PNG\r\n\x1a\n", headers={
+            "X-Desk-Client": self.teacher.actor,
+            "Content-Type": "Image/PNG ; parameter=value",
+        })
+        with self.teacher.http.open(request) as response:
+            self.assertEqual(response.status, 201)
+            self.assertRegex(json.load(response)["asset"], r"^[a-f0-9]{64}$")
+
     def test_new_object_types_and_validation(self):
         highlighter = {"type": "stroke", "points": [[1, 1], [10, 10]], "color": "#d97706", "width": 24, "opacity": 0.35}
         sized_text = {"type": "text", "x": 10, "y": 20, "text": "Формула", "color": "#17253d", "size": 34}
@@ -293,7 +304,11 @@ class DeskTests(unittest.TestCase):
         image = {"type": "image", "x": 5, "y": 5, "w": 120, "h": 80, "src": "data:image/png;base64,iVBORw0KGgo="}
         for val in (highlighter, sized_text, arrow, image):
             self.assertEqual(self.op(put(val))["status"], "applied")
-        self.assertEqual([o["value"] for o in self.sync()["objects"]], [highlighter, sized_text, arrow, image])
+        values = [o["value"] for o in self.sync()["objects"]]
+        self.assertEqual(values[:3], [highlighter, sized_text, arrow])
+        self.assertEqual({key: value for key, value in values[3].items() if key != "asset"},
+                         {key: value for key, value in image.items() if key != "src"})
+        self.assertRegex(values[3]["asset"], r"^[a-f0-9]{64}$")
 
         # SVG data URLs must be rejected
         bad_svg = {"type": "image", "x": 0, "y": 0, "w": 10, "h": 10, "src": "data:image/svg+xml;base64,PHN2Zz4="}

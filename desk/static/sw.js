@@ -1,5 +1,5 @@
-const CACHE = "desk-shell-v4";
-const ASSETS = ["/", "/style.css", "/app.js", "/canvas.js", "/storage.js", "/school.js"];
+const CACHE = "desk-shell-v8";
+const ASSETS = ["/", "/style.css", "/app.js", "/canvas.js", "/storage.js", "/school.js", "/socket.js"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ASSETS)).then(() => self.skipWaiting()));

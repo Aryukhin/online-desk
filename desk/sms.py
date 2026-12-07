@@ -46,7 +46,7 @@ class SmsRu:
             raise SmsError(uncertain=True) from error
 
 
-def send_reminders(store, send_sms, now=None):
+def send_reminders(store, send_sms=None, now=None, messengers=None):
     """Claim each eligible reminder before contacting the provider."""
     sent = 0
     fixed_time = now
@@ -57,20 +57,28 @@ def send_reminders(store, send_sms, now=None):
             db.execute("UPDATE homework SET reminder='unknown' WHERE reminder='sending' AND claim_at<=?",
                        (now - CLAIM_TIMEOUT,))
             row = db.execute(
-                """SELECT h.id, s.phone FROM homework h
+                """SELECT h.*,s.phone,s.reminder_channel,s.telegram_chat,s.whatsapp_phone FROM homework h
                    JOIN board_students a ON a.board=h.board AND a.student=h.student
                    JOIN students s ON s.id=h.student
-                   WHERE h.reminder='pending' AND h.due>? AND h.due<=? AND s.phone IS NOT NULL
-                   ORDER BY h.due, h.id LIMIT 1""", (now, now + REMINDER_LEAD),
+                   WHERE h.reminder='pending' AND h.completed=0 AND h.due>? AND h.due<=?
+                     AND ((? AND s.reminder_channel='sms' AND s.phone IS NOT NULL)
+                       OR (? AND s.reminder_channel='telegram' AND s.telegram_chat IS NOT NULL)
+                       OR (? AND s.reminder_channel='whatsapp' AND s.whatsapp_phone IS NOT NULL))
+                   ORDER BY h.due, h.id LIMIT 1""",
+                (now, now + REMINDER_LEAD, bool(send_sms), bool(messengers and messengers.telegram),
+                 bool(messengers and messengers.whatsapp)),
             ).fetchone()
             if row is None:
                 return sent
             db.execute("UPDATE homework SET reminder='sending',claim_at=? WHERE id=?", (now, row["id"]))
         try:
-            send_sms(row["phone"], "Скоро срок сдачи домашнего задания. Подробности в личном кабинете онлайн-доски.")
+            if row["reminder_channel"] == "sms":
+                send_sms(row["phone"], "Скоро срок сдачи домашнего задания. Подробности в личном кабинете онлайн-доски.")
+            else:
+                messengers.remind(row)
         except SmsError as error:
             status = "unknown" if error.uncertain else "failed"
-            logger.warning("Homework SMS %s for %s", status, row["id"])
+            logger.warning("Homework notification %s for %s", status, row["id"])
         else:
             status = "sent"
             sent += 1

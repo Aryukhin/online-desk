@@ -89,6 +89,8 @@ canvas[data-tool="ellipse"], canvas[data-tool="laser"] { cursor: crosshair; }
 canvas[data-tool="eraser"] { cursor: cell; }
 canvas[data-tool="hand"] { cursor: grab; }
 canvas[data-tool="select"] { cursor: default; }
+canvas[data-navigation-gestures]:not([data-dragging])[data-tool="pen"],
+canvas[data-navigation-gestures]:not([data-dragging])[data-tool="highlighter"] { cursor: grab; }
 canvas[data-dragging] { cursor: grabbing; }
 
 .tool-tray, .zoom {
@@ -150,9 +152,13 @@ canvas[data-dragging] { cursor: grabbing; }
 .zoom button { min-width: 36px; min-height: 36px; padding: 3px 8px; border-color: transparent; font-size: .85rem; }
 .zoom-sep { width: 1px; height: 22px; background: var(--line); margin-inline: 2px; }
 #zoom-reset { min-width: 58px; font-variant-numeric: tabular-nums; }
-.board-notice {
+.board-feedback {
   position: absolute; bottom: 70px; right: 16px; z-index: 3;
-  max-width: min(360px, calc(100% - 32px)); padding: 10px 15px; border-radius: 10px;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  max-width: min(360px, calc(100% - 32px)); pointer-events: none;
+}
+.board-notice {
+  max-width: 100%; padding: 10px 15px; border-radius: 10px;
   background: #17253d; color: #fff; box-shadow: var(--shadow); font-size: .9rem;
 }
 
@@ -209,4 +215,9 @@ dialog form, .invite-panel { display: grid; gap: 12px; }
   .sidebar:has(.school-nav) { flex-wrap: wrap; gap: 8px 14px; }
   .school-nav { flex-direction: row; order: 2; width: 100%; }
   .portal-grid { grid-template-columns: 1fr; }
+}
+
+canvas.minimap {
+  width: min(150px, 30vw); height: auto;
+  background: #f5f8fc; border: 1px solid #c9d6e8; border-radius: 8px; pointer-events: none;
 }

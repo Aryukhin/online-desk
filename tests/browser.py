@@ -1,11 +1,17 @@
+import asyncio
+import json
 import os
 import tempfile
+from base64 import b64decode
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlparse
 
 from playwright.sync_api import expect, sync_playwright
 
-from tests.test_desk import PASSWORD, serve
+from desk.asgi import LiveBoard
+from tests.asgi_server import serve
+from tests.test_desk import PASSWORD
 
 
 def canvas_point(page, x, y):
@@ -19,6 +25,33 @@ def draw(page, start, end, release=True):
     page.mouse.move(*canvas_point(page, *end), steps=8)
     if release:
         page.mouse.up()
+
+
+def draw_with_stylus(cdp, page, start, end):
+    for event, pos, button, buttons in (
+        ("mousePressed", start, "left", 1),
+        ("mouseMoved", end, "none", 1),
+        ("mouseReleased", end, "left", 0),
+    ):
+        x, y = canvas_point(page, *pos)
+        cdp.send("Input.dispatchMouseEvent", {
+            "type": event, "x": x, "y": y, "button": button, "buttons": buttons,
+            "clickCount": 1, "pointerType": "pen",
+        })
+
+
+def touch(cdp, page, event, *points):
+    coordinates = [
+        {"x": x, "y": y, "id": index}
+        for index, (x, y) in enumerate(canvas_point(page, *pos) for pos in points)
+    ]
+    cdp.send("Input.dispatchTouchEvent", {"type": event, "touchPoints": coordinates})
+
+
+def drag_with_touch(cdp, page, start, end):
+    touch(cdp, page, "touchStart", start)
+    touch(cdp, page, "touchMove", end)
+    touch(cdp, page, "touchEnd")
 
 
 def pixel(page, point, hex_color, present=True):
@@ -62,6 +95,175 @@ def verify(page, board, condition):
     raise AssertionError(state(page, board))
 
 
+def check_navigation_gestures(browser, url):
+    context = browser.new_context(viewport={"width": 1200, "height": 780}, has_touch=True)
+    page = context.new_page()
+    cdp = context.new_cdp_session(page)
+    sockets = []
+    page.on("websocket", lambda socket: sockets.append(socket))
+    page.goto(url)
+    page.get_by_label("Пароль преподавателя").fill(PASSWORD)
+    page.get_by_role("button", name="Войти").click()
+    page.get_by_role("button", name="Новая доска").click()
+    page.get_by_label("Название").fill("Жесты")
+    page.get_by_role("button", name="Сохранить", exact=True).click()
+    saved(page)
+    gestures = page.get_by_role("button", name="Жесты", exact=True)
+    expect(gestures).to_have_attribute("aria-pressed", "false")
+    expect(page.get_by_role("button", name="Перо", exact=True)).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#minimap")).to_be_hidden()
+    board = urlparse(page.url).path.split("/")[-1]
+
+    png = page.evaluate("""() => {
+        const image = document.createElement("canvas");
+        image.width = 140;
+        image.height = 100;
+        const ctx = image.getContext("2d");
+        ctx.fillStyle = "#e89f26";
+        ctx.fillRect(0, 0, image.width, image.height);
+        return image.toDataURL().split(",")[1];
+    }""")
+    upload = {"name": "picture.png", "mimeType": "image/png", "buffer": b64decode(png)}
+    upload_url = f"**/api/boards/{board}/assets"
+    page.route(upload_url, lambda route: route.fulfill(
+        status=502, content_type="text/html", body="<h1>Bad Gateway</h1>",
+    ), times=1)
+    page.locator("#image-file").set_input_files(upload)
+    verify(page, board, lambda data: len(data["objects"]) == 1)
+    image = state(page, board)["objects"][0]["value"]
+    assert image["type"] == "image"
+    x, y = image["x"], image["y"]
+
+    def image_is(data, position):
+        pictures = [obj["value"] for obj in data["objects"] if obj["value"]["type"] == "image"]
+        return len(pictures) == 1 and (pictures[0]["x"], pictures[0]["y"]) == position
+
+    gestures.click()
+    draw(page, (x + 25, y + 25), (x + 95, y + 60))
+    x, y = x + 70, y + 35
+    verify(page, board, lambda data: image_is(data, (x, y)))
+    draw(page, (450, 180), (500, 210))
+    pixel(page, (x + image["w"] + 20, y + 45), "#e89f26")
+    assert len(state(page, board)["objects"]) == 1
+
+    gestures.click()
+    page.get_by_role("button", name="Ластик", exact=True).click()
+    draw_with_stylus(cdp, page, (330, 160), (350, 160))
+    page.get_by_role("button", name="Перо", exact=True).click()
+    page.wait_for_timeout(300)
+    expect(gestures).to_have_attribute("aria-pressed", "false")
+    drag_with_touch(cdp, page, (x + 75, y + 55), (x - 5, y + 95))
+    x, y = x - 80, y + 40
+    verify(page, board, lambda data: image_is(data, (x, y)))
+    drag_with_touch(cdp, page, (380, 180), (410, 160))
+    pixel(page, (x + image["w"] + 65, y + 25), "#e89f26")
+    assert len(state(page, board)["objects"]) == 1
+    assert image_is(state(page, board), (x, y))
+
+    # Drawing on the selected image must leave its position intact.
+    page.get_by_role("button", name="Синий", exact=True).click()
+    draw_with_stylus(cdp, page, (x + 110, y + 50), (x + 170, y + 50))
+    pixel(page, (x + 140, y + 50), "#275fe5")
+    verify(page, board, lambda data: len(data["objects"]) == 2 and image_is(data, (x, y)))
+
+    page.get_by_role("button", name="Выбор", exact=True).click()
+    draw_with_stylus(cdp, page, (480, 200), (550, 200))
+    pixel(page, (510, 200), "#275fe5")
+    verify(page, board, lambda data: len(data["objects"]) == 3 and image_is(data, (x, y)))
+
+    page.get_by_role("button", name="Ластик", exact=True).click()
+    draw_with_stylus(cdp, page, (x + 110, y + 50), (x + 170, y + 50))
+    verify(page, board, lambda data: len(data["objects"]) == 2 and image_is(data, (x, y)))
+    pixel(page, (x + 140, y + 50), "#e89f26")
+
+    page.get_by_role("button", name="Линия", exact=True).click()
+    draw(page, (620, 150), (720, 150))
+    verify(page, board, lambda data: any(obj["value"]["type"] == "shape" for obj in data["objects"]))
+    page.get_by_role("button", name="Выбор", exact=True).click()
+    page.mouse.click(*canvas_point(page, 660, 150))
+    draw(page, (720, 150), (740, 200))
+    verify(page, board, lambda data: any(
+        obj["value"]["type"] == "shape" and obj["value"]["x1"] == 540
+        and obj["value"]["y1"] == 140 and obj["value"]["y2"] == 190 for obj in data["objects"]
+    ))
+    page.mouse.move(*canvas_point(page, x + 120, y + 60))
+    page.mouse.wheel(0, -100)
+    expect(page.locator("#zoom-reset")).not_to_have_text("100%")
+    pixel(page, (x + 120, y + 60), "#e89f26")
+    minimap = page.locator("#minimap")
+    expect(minimap).to_be_visible()
+    gestures.click()
+    gestures.click()
+    notice = page.locator("#board-notice").bounding_box()
+    mini = minimap.bounding_box()
+    assert notice["y"] + notice["height"] <= mini["y"]
+    page.mouse.move(*canvas_point(page, x + 120, y + 60))
+    page.mouse.wheel(0, 100)
+    expect(page.locator("#zoom-reset")).to_have_text("100%")
+    expect(minimap).to_be_hidden()
+
+    original_send = LiveBoard.send_json
+
+    async def delayed_ack(self, message):
+        if message["type"] == "ack":
+            await asyncio.sleep(0.65)
+        return await original_send(self, message)
+
+    page.get_by_role("button", name="Перо", exact=True).click()
+    with patch.object(LiveBoard, "send_json", delayed_ack):
+        for row in (265, 290, 315, 340):
+            draw_with_stylus(cdp, page, (350, row), (420, row))
+        expect(page.locator("#status")).to_have_text("Сохранение…")
+        for row in (265, 290, 315, 340):
+            pixel(page, (390, row), "#275fe5")
+        saved(page)
+    verify(page, board, lambda data: len(data["objects"]) == 7)
+
+    # Add a second finger during an image gesture. Pinch must take over without moving the image.
+    page.wait_for_timeout(300)
+    first, second = (x + 105, y + 40), (x + 165, y + 40)
+    touch(cdp, page, "touchStart", first)
+    touch(cdp, page, "touchStart", first, second)
+    touch(cdp, page, "touchMove", (first[0] - 25, first[1]), (second[0] + 25, second[1]))
+    touch(cdp, page, "touchEnd")
+    expect(page.locator("#zoom-reset")).not_to_have_text("100%")
+    assert image_is(state(page, board), (x, y))
+
+    # A new pen contact can arrive before the first pointerup is delivered.
+    page.evaluate("""() => {
+        const canvas = document.getElementById("canvas");
+        const rect = canvas.getBoundingClientRect();
+        const previousCapture = canvas.setPointerCapture;
+        canvas.setPointerCapture = () => {};
+        const send = (type, pointerId, x, y) => canvas.dispatchEvent(new PointerEvent(type, {
+            pointerId, pointerType: "pen", button: type === "pointermove" ? -1 : 0,
+            buttons: type === "pointerup" ? 0 : 1, clientX: rect.left + x, clientY: rect.top + y,
+        }));
+        try {
+            send("pointerdown", 51, 350, 375);
+            send("pointermove", 51, 415, 375);
+            send("pointerdown", 52, 350, 400);
+            send("pointermove", 52, 415, 400);
+            send("pointerup", 52, 415, 400);
+        } finally {
+            canvas.setPointerCapture = previousCapture;
+        }
+    }""")
+    verify(page, board, lambda data: len(data["objects"]) == 9)
+
+    page.route(upload_url, lambda route: route.fulfill(
+        status=403, content_type="text/html", body="<h1>Forbidden</h1>",
+    ))
+    page.locator("#image-file").set_input_files({**upload, "name": "denied.png"})
+    expect(page.locator("#entrance-title")).to_have_text("Не удалось открыть доску")
+    assert sockets[-1].is_closed()
+    socket_count = len(sockets)
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    page.wait_for_timeout(450)
+    assert len(sockets) == socket_count
+    context.close()
+
+
 def main():
     with tempfile.TemporaryDirectory() as temporary, serve(Path(temporary) / "desk.sqlite3", PASSWORD) as url, sync_playwright() as p:
         browser = p.chromium.launch(channel=os.environ.get("DESK_TEST_CHANNEL") or None)
@@ -70,6 +272,9 @@ def main():
         teacher = teacher_context.new_page()
         guest = guest_context.new_page()
         errors = []
+        sent, received = [], []
+        teacher.on("websocket", lambda socket: socket.on("framesent", lambda frame: sent.append(json.loads(frame))))
+        guest.on("websocket", lambda socket: socket.on("framereceived", lambda frame: received.append(json.loads(frame))))
         teacher.on("pageerror", lambda error: errors.append(str(error)))
         guest.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -80,6 +285,7 @@ def main():
         teacher.get_by_label("Название").fill("Алгебра")
         teacher.get_by_role("button", name="Сохранить", exact=True).click()
         saved(teacher)
+        expect(teacher.get_by_role("button", name="Жесты", exact=True)).to_have_attribute("aria-pressed", "false")
         teacher.get_by_role("button", name="Переименовать доску").click()
         teacher.get_by_label("Название").fill("Алгебра · уравнения")
         teacher.get_by_role("button", name="Сохранить", exact=True).click()
@@ -89,12 +295,17 @@ def main():
         teacher.get_by_role("button", name="Закрыть").click()
         guest.goto(invite)
         saved(guest)
+        expect(guest.get_by_role("button", name="Жесты", exact=True)).to_have_attribute("aria-pressed", "false")
         board = urlparse(guest.url).path.split("/")[-1]
 
         teacher.get_by_role("button", name="Синий", exact=True).click()
         teacher.get_by_label("Толщина пера").select_option("8")
         draw(teacher, (380, 240), (510, 240), release=False)
         pixel(guest, (460, 240), "#275fe5")
+        teacher.mouse.move(*canvas_point(teacher, 570, 240), steps=3)
+        pixel(guest, (550, 240), "#275fe5")
+        assert any(frame["type"] == "preview" and "offset" in frame["data"] for frame in sent)
+        assert any(frame["type"] == "state" and frame["preview"]["append"] for frame in received)
         assert state(guest, board)["objects"] == []
         teacher.mouse.up()
         saved(teacher)
@@ -116,7 +327,7 @@ def main():
         saved(teacher)
         guest.wait_for_function("""async () => {
             const db = await new Promise((resolve) => {
-                const r = indexedDB.open("online-desk", 1);
+                const r = indexedDB.open("online-desk", 2);
                 r.onsuccess = () => resolve(r.result);
             });
             return new Promise((resolve) => {
@@ -154,16 +365,7 @@ def main():
         draw(teacher, (550, 170), (550, 230))
         pixel(teacher, (670, 440), "#c53947")
         teacher.get_by_role("button", name="Перо").click()
-        start = canvas_point(teacher, 350, 570)
-        end = canvas_point(teacher, 420, 570)
-        cdp = teacher_context.new_cdp_session(teacher)
-        for event, point, button, buttons in (
-            ("mousePressed", start, "left", 1), ("mouseMoved", end, "none", 1), ("mouseReleased", end, "left", 0),
-        ):
-            cdp.send("Input.dispatchMouseEvent", {
-                "type": event, "x": point[0], "y": point[1], "button": button, "buttons": buttons,
-                "clickCount": 1, "pointerType": "pen",
-            })
+        draw_with_stylus(teacher_context.new_cdp_session(teacher), teacher, (350, 570), (420, 570))
         pixel(teacher, (400, 570), "#14795c")
         saved(teacher)
 
@@ -176,7 +378,7 @@ def main():
         pixel(guest, (500, 560), "#275fe5")
         guest.wait_for_function("""async () => {
             const db = await new Promise((resolve) => {
-                const r = indexedDB.open("online-desk", 1);
+                const r = indexedDB.open("online-desk", 2);
                 r.onsuccess = () => resolve(r.result);
             });
             return new Promise((resolve) => {
@@ -206,7 +408,8 @@ def main():
         saved(guest)
         pixel(guest, (500, 560), "#275fe5")
         assert not errors, errors
-        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, pen events, offline reload, reconnection, link rotation")
+        check_navigation_gestures(browser, url)
+        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, link rotation")
         browser.close()
 
 

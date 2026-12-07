@@ -54,11 +54,13 @@ function rows(id, children, emptyText) {
   el(id).replaceChildren(...(children.length ? children : [node("p", emptyText)]));
 }
 
+const channelNames = { telegram: "Telegram", whatsapp: "WhatsApp", sms: "SMS" };
+
 const reminderText = {
   pending: "Ожидает отправки",
   sending: "Отправляется",
-  sent: "Принято SMS-провайдером",
-  failed: "SMS отклонено",
+  sent: "Напоминание отправлено",
+  failed: "Напоминание отклонено",
   unknown: "Статус отправки неизвестен",
 };
 
@@ -67,19 +69,29 @@ function homeworkRow(task, options = {}) {
   const content = node("div");
   if (options.link) {
     const link = node("a", task.title);
-    link.href = "/student/board/" + task.board;
+    link.href = "/student/board/" + (task.lesson || task.board) + "?lesson=1";
+    if (task.day) content.append(node("small", new Date(task.day + "T12:00").toLocaleDateString("ru")));
     content.append(link);
   }
   content.append(node("p", task.text), dateNode(task.due * 1000));
   const expired = task.due * 1000 <= Date.now();
+  if (task.completed) content.append(node("small", "Завершено"));
   if (options.edit) {
     content.append(node("small", task.reminder === "pending" && expired ? "Срок прошёл"
       : reminderText[task.reminder]));
-  } else if (expired) {
+  } else if (expired && !task.completed) {
     content.append(node("small", "Срок прошёл"));
   }
   item.append(content);
-  if (options.edit) item.append(button("Изменить", () => options.edit(task)));
+  if (options.edit) {
+    const controls = node("div", null, "school-task-actions");
+    controls.append(
+      button("Изменить", () => options.edit(task)),
+      button(task.completed ? "Возобновить" : "Завершить", () => options.change(task, task.completed ? "reopen" : "complete")),
+      button("Удалить", () => options.change(task, "delete")),
+    );
+    item.append(controls);
+  }
   return item;
 }
 
@@ -87,6 +99,9 @@ export function setupSchool({ api, getClientId, entrance, teacherSession }) {
   let notes;
   let assignment;
   let homework;
+  let profile;
+  let lessons;
+  let selectedChannel = "off";
 
   const boardApi = (id, action, payload, student = false) => {
     const headers = { "X-Desk-Client": getClientId() };
@@ -145,18 +160,28 @@ export function setupSchool({ api, getClientId, entrance, teacherSession }) {
 
   async function portal() {
     try {
-      const { student, boards, homework: tasks, sms } = await api("/api/student");
+      const { student, boards, homework: tasks, channels } = await api("/api/student");
       localStorage.setItem("desk-student", student.id);
       show("entrance", false);
       show("student-portal");
       el("portal-name").textContent = student.name;
       el("portal-username").textContent = student.username;
-      el("phone-status").textContent = student.phone ? "Подтверждён " + student.phone
-        : sms ? "Подтвердите номер, чтобы получать напоминания." : "Отправка SMS пока не настроена.";
-      el("phone-number").value = student.phone || "";
-      show("phone-start", sms);
-      show("phone-remove", Boolean(student.phone));
+      selectedChannel = student.reminder_channel;
+      const channel = el("reminder-channel");
+      for (const option of channel.options) {
+        option.disabled = option.value !== "off" && !channels[option.value];
+      }
+      channel.value = selectedChannel;
+      const phone = selectedChannel === "whatsapp" ? student.whatsapp_phone : student.phone;
+      el("phone-status").textContent = selectedChannel === "off" ? "Напоминания отключены."
+        : selectedChannel === "telegram" ? "Telegram подключён"
+          : phone ? "Подтверждён " + phone : "Подтвердите номер.";
+      el("phone-number").value = phone || "";
+      show("phone-start", (selectedChannel === "sms" || selectedChannel === "whatsapp") && channels[selectedChannel]);
+      show("phone-remove", selectedChannel === "sms" && Boolean(phone));
       show("phone-confirm", false);
+      show("telegram-link", false);
+      show("telegram-refresh", false);
       feedback("portal-error", "");
       rows("portal-homework", tasks.map((task) => homeworkRow(task, { link: true })), "Заданий пока нет.");
       rows("portal-boards", boards.map((board) => {
@@ -172,9 +197,49 @@ export function setupSchool({ api, getClientId, entrance, teacherSession }) {
     }
   }
 
+  el("reminder-channel").onchange = async (event) => {
+    const control = event.target;
+    selectedChannel = control.value;
+    control.disabled = true;
+    feedback("portal-error", "");
+    show("phone-confirm", false);
+    show("phone-start", false);
+    show("phone-remove", false);
+    show("telegram-link", false);
+    show("telegram-refresh", false);
+    try {
+      const result = await api("/api/student/notifications", { channel: selectedChannel });
+      if (result.link) {
+        el("telegram-link").href = result.link;
+        show("telegram-link");
+        show("telegram-refresh");
+        el("phone-status").textContent = "Откройте бота и нажмите «Запустить».";
+      } else if (result.verification) {
+        el("phone-number").value = "";
+        show("phone-start");
+        el("phone-status").textContent = "Подтвердите номер для " + channelNames[selectedChannel] + ".";
+      } else {
+        await portal();
+      }
+    } catch (error) {
+      feedback("portal-error", message(error));
+    } finally {
+      control.disabled = false;
+    }
+  };
+  el("telegram-refresh").onclick = async () => {
+    try {
+      const { student } = await api("/api/student");
+      if (student.telegram_linked) await portal();
+      else el("phone-status").textContent = "Ожидаем подтверждения от бота.";
+    } catch (error) {
+      feedback("portal-error", message(error));
+    }
+  };
+
   submit("phone-start", "portal-error", async () => {
-    await api("/api/student/phone/start", { phone: el("phone-number").value });
-    el("phone-status").textContent = "Введите код из SMS. Он действует 10 минут.";
+    await api("/api/student/phone/start", { phone: el("phone-number").value, channel: selectedChannel });
+    el("phone-status").textContent = "Введите код из сообщения. Он действует 10 минут.";
     el("phone-code").value = "";
     show("phone-confirm");
     el("phone-code").focus();
@@ -225,7 +290,8 @@ export function setupSchool({ api, getClientId, entrance, teacherSession }) {
             invitation.disabled = false;
           }
         });
-        record.append(content, invitation);
+        record.append(content, button("Карточка", () =>
+          openProfile(student.id, (error) => feedback("roster-error", error), roster)), invitation);
         return record;
       }));
     } catch (error) {
@@ -293,6 +359,11 @@ export function setupSchool({ api, getClientId, entrance, teacherSession }) {
       el("assignment-student").replaceChildren(option("Без назначения", ""), ...students.map((record) =>
         option(record.name + " (" + record.username + ")", record.id)));
       el("assignment-student").value = student?.id || "";
+      show("assignment-profile", Boolean(student));
+      el("assignment-profile").onclick = () => {
+        el("assignment-dialog").close();
+        void openProfile(student.id, report);
+      };
       feedback("assignment-error", "");
       el("assignment-dialog").showModal();
     } catch (error) {
@@ -321,7 +392,17 @@ export function setupSchool({ api, getClientId, entrance, teacherSession }) {
     show("homework-assignee", !homework.readOnly);
     el("homework-assignee").textContent = student ? student.name : "Сначала назначьте ученика на доску.";
     rows("homework-list", tasks.map((task) => homeworkRow(task,
-      student ? { edit: editHomework } : {})), "Заданий на этой доске пока нет.");
+      student ? { edit: editHomework, change: changeHomework } : {})), "Заданий на этой доске пока нет.");
+  }
+
+  async function changeHomework(task, action) {
+    if (action === "delete" && !window.confirm("Удалить домашнее задание?")) return;
+    try {
+      await boardApi(homework.id, "homework", { id: task.id, action, student: homework.student });
+      await loadHomework();
+    } catch (error) {
+      feedback("homework-error", message(error));
+    }
   }
 
   async function openHomework(id, readOnly, report) {
@@ -346,8 +427,58 @@ export function setupSchool({ api, getClientId, entrance, teacherSession }) {
     await loadHomework();
   });
 
+  async function openProfile(id, report, saved) {
+    try {
+      const current = await api("/api/students/" + id + "/profile");
+      profile = { id, saved };
+      for (const [field, value] of Object.entries(current)) el("profile-" + field).value = value;
+      feedback("profile-error", "");
+      el("profile-dialog").showModal();
+    } catch (error) {
+      report(message(error));
+    }
+  }
+
+  submit("profile-form", "profile-error", async () => {
+    const fields = ["name", "subject", "level", "goals", "notes"];
+    await api("/api/students/" + profile.id + "/profile",
+      Object.fromEntries(fields.map((field) => [field, el("profile-" + field).value])));
+    el("profile-dialog").close();
+    await profile.saved?.();
+  });
+
+  async function openLessons({ request, teacher, href, active }, report) {
+    try {
+      const { lessons: records } = await request("lessons");
+      lessons = { request, href };
+      rows("lessons-list", records.map((lesson) => {
+        const card = node("article", null, "school-entry");
+        const link = node("a", lesson.title);
+        link.href = href(lesson.id);
+        if (lesson.id === active) link.setAttribute("aria-current", "page");
+        card.append(link);
+        if (lesson.day) card.append(node("small", new Date(lesson.day + "T12:00").toLocaleDateString("ru")));
+        return card;
+      }), "Занятий пока нет.");
+      show("lesson-form", teacher);
+      el("lesson-form").reset();
+      el("lesson-day").value = localDate(Date.now() / 1000).slice(0, 10);
+      feedback("lessons-error", "");
+      el("lessons-dialog").showModal();
+    } catch (error) {
+      report(message(error));
+    }
+  }
+
+  submit("lesson-form", "lessons-error", async () => {
+    const { id } = await lessons.request("lessons", {
+      title: el("lesson-title").value, day: el("lesson-day").value,
+    });
+    location.assign(lessons.href(id));
+  });
+
   for (const control of document.querySelectorAll("button[data-close]")) {
     control.onclick = () => el(control.dataset.close).close();
   }
-  return { assign, editNotes, openHomework, portal, register, requireStudent, roster };
+  return { assign, editNotes, openHomework, openLessons, portal, register, requireStudent, roster };
 }

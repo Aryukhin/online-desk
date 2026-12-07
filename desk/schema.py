@@ -1,7 +1,6 @@
-DATABASE_VERSION = 2
+DATABASE_VERSION = 5
 
 SCHOOL_SCHEMA = """
-BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS students (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -52,5 +51,47 @@ CREATE TABLE IF NOT EXISTS homework (
 CREATE INDEX IF NOT EXISTS homework_board ON homework(board, student, due);
 CREATE INDEX IF NOT EXISTS homework_reminder ON homework(reminder, due);
 PRAGMA user_version=2;
-COMMIT;
 """
+
+MIGRATIONS = {
+    3: """
+        CREATE TABLE board_assets (
+            board TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+            id TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            data BLOB NOT NULL,
+            PRIMARY KEY (board, id)
+        );
+    """,
+    4: """
+        CREATE TABLE lessons (
+            id TEXT PRIMARY KEY REFERENCES boards(id) ON DELETE CASCADE,
+            board TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+            day TEXT NOT NULL,
+            created INTEGER NOT NULL
+        );
+        CREATE INDEX lessons_board ON lessons(board, created);
+        CREATE TABLE student_profiles (
+            student TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+            subject TEXT NOT NULL,
+            level TEXT NOT NULL,
+            goals TEXT NOT NULL,
+            notes TEXT NOT NULL
+        );
+        ALTER TABLE homework ADD COLUMN lesson TEXT REFERENCES lessons(id) ON DELETE CASCADE;
+        ALTER TABLE homework ADD COLUMN completed INTEGER NOT NULL DEFAULT 0;
+    """,
+    5: """
+        ALTER TABLE students ADD COLUMN reminder_channel TEXT NOT NULL DEFAULT 'off';
+        ALTER TABLE students ADD COLUMN telegram_chat TEXT;
+        ALTER TABLE students ADD COLUMN whatsapp_phone TEXT;
+        UPDATE students SET reminder_channel='sms' WHERE phone IS NOT NULL;
+        ALTER TABLE phone_challenges ADD COLUMN channel TEXT NOT NULL DEFAULT 'sms';
+        CREATE TABLE telegram_enrollment (
+            student TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+            token TEXT NOT NULL UNIQUE,
+            expires INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX student_telegram_chat ON students(telegram_chat);
+    """,
+}

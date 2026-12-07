@@ -57,16 +57,25 @@
           <div id="portal-homework" class="school-list"></div>
         </section>
         <section class="school-panel" aria-labelledby="portal-phone-title">
-          <h2 id="portal-phone-title">SMS о домашнем задании</h2>
+          <h2 id="portal-phone-title">Напоминания о домашнем задании</h2>
           <p>Логин для входа <strong id="portal-username"></strong></p>
+          <label for="reminder-channel">Канал напоминаний</label>
+          <select id="reminder-channel">
+            <option value="off">Отключено</option>
+            <option value="telegram">Telegram</option>
+            <option value="whatsapp">WhatsApp</option>
+            <option value="sms">SMS</option>
+          </select>
           <p id="phone-status" role="status"></p>
+          <a id="telegram-link" target="_blank" rel="noopener noreferrer" hidden>Открыть бота в Telegram</a>
+          <button id="telegram-refresh" type="button" hidden>Проверить подключение</button>
           <form id="phone-start" class="school-form" hidden>
             <label for="phone-number">Номер телефона с кодом страны</label>
             <input id="phone-number" type="tel" autocomplete="tel" placeholder="+79991234567" maxlength="35" required>
             <button type="submit">Получить код</button>
           </form>
           <form id="phone-confirm" class="school-form" hidden>
-            <label for="phone-code">Код из SMS</label>
+            <label for="phone-code">Код из сообщения</label>
             <input id="phone-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
             <button type="submit" class="primary">Подтвердить номер</button>
           </form>
@@ -122,6 +131,7 @@
       <div id="status" class="status" role="status" data-state="working">Подключение…</div>
       <span id="participants" class="participants" role="status" hidden></span>
       <div class="header-actions">
+        <button id="board-lessons" type="button" class="small">Занятия</button>
         <button id="board-notes" type="button" class="small" hidden>Заметки</button>
         <button id="board-assignment" type="button" class="small" hidden>Ученик</button>
         <button id="board-homework" type="button" class="small" hidden>Домашнее задание</button>
@@ -135,7 +145,7 @@
 
       <div id="tool-tray" class="tool-tray" data-side="left">
         <div class="tray-bar">
-          <button id="stylus-only" type="button" class="tray-chip" aria-pressed="false" title="Режим iPad: стилус рисует, палец двигает холст">Стилус</button>
+          <button id="navigation-gestures" type="button" class="tray-chip" aria-pressed="false" title="Включить перемещение холста и изображений мышью и пальцем">Жесты</button>
           <button id="tray-dock" type="button" class="tray-icon" title="Перенести панель влево / вправо" aria-label="Перенести панель">⇄</button>
           <button id="tray-collapse" type="button" class="tray-icon" aria-expanded="true" title="Свернуть панель" aria-label="Свернуть панель">−</button>
         </div>
@@ -205,7 +215,10 @@
         </div>
       </div>
 
-      <div id="board-notice" class="board-notice" role="status" hidden></div>
+      <div class="board-feedback">
+        <div id="board-notice" class="board-notice" role="status" hidden></div>
+        <canvas id="minimap" class="minimap" width="180" height="112" aria-label="Мини-карта доски" hidden></canvas>
+      </div>
       <div class="zoom" role="group" aria-label="Фон и масштаб">
         <button id="grid-mode" type="button" title="Переключить фон доски (точки / клетка / линейка / чистый)" aria-label="Фон доски">Точки</button>
         <span class="zoom-sep" aria-hidden="true"></span>
@@ -310,6 +323,7 @@
       <label for="assignment-student">Выберите ученика</label>
       <select id="assignment-student"></select>
       <a href="/students">Управление учениками</a>
+      <button id="assignment-profile" type="button" hidden>Карточка ученика</button>
       <p id="assignment-error" role="alert" class="error" hidden></p>
       <div class="dialog-actions">
         <button type="button" data-close="assignment-dialog">Закрыть</button>
@@ -347,6 +361,41 @@
       </form>
       <p id="homework-error" role="alert" class="error" hidden></p>
       <div class="dialog-actions"><button type="button" data-close="homework-dialog">Закрыть</button></div>
+    </div>
+  </dialog>
+  <dialog id="profile-dialog" aria-labelledby="profile-title">
+    <form id="profile-form" class="school-form">
+      <h2 id="profile-title">Карточка ученика</h2>
+      <label for="profile-name">Имя</label>
+      <input id="profile-name" required maxlength="100">
+      <label for="profile-subject">Предмет</label>
+      <input id="profile-subject" maxlength="120">
+      <label for="profile-level">Текущий уровень</label>
+      <input id="profile-level" maxlength="120">
+      <label for="profile-goals">Цели</label>
+      <textarea id="profile-goals" maxlength="2000" rows="2"></textarea>
+      <label for="profile-notes">Личные заметки</label>
+      <textarea id="profile-notes" maxlength="4000" rows="3"></textarea>
+      <p class="error" id="profile-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" data-close="profile-dialog">Закрыть</button>
+        <button type="submit" class="primary">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="lessons-dialog" aria-labelledby="lessons-title">
+    <div class="school-form">
+      <h2 id="lessons-title">Занятия</h2>
+      <div id="lessons-list" class="school-list"></div>
+      <form id="lesson-form" class="school-form" hidden>
+        <label for="lesson-title">Тема нового занятия</label>
+        <input id="lesson-title" required maxlength="100">
+        <label for="lesson-day">Дата занятия</label>
+        <input id="lesson-day" type="date" required>
+        <button type="submit" class="primary">Создать занятие</button>
+      </form>
+      <p class="error" id="lessons-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" data-close="lessons-dialog">Закрыть</button></div>
     </div>
   </dialog>
 </body>

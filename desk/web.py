@@ -11,6 +11,8 @@ from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs
 
+from .assets import ASSET_ID, IMAGE_SRC, MAX_IMAGE_BYTES, canonical_image, save_image
+from .messaging import Messengers
 from .protocol import TOKEN, ApiError, is_uuid, require, text_field
 from .school import School
 from .sms import SmsRu
@@ -18,12 +20,12 @@ from .store import SESSION_AGE, Store, digest, encode
 
 
 STATIC = Path(__file__).with_name("static")
-IMAGE_SRC = re.compile(r"data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+")
 SESSION = "desk_session"
 LIVE_WINDOW = 3
 LASER_WINDOW = 2
 FOLLOW_WINDOW = 15
 PARTICIPANT_WINDOW = 12
+EVENT_BATCH = 200
 
 
 def number(value, lower=-1e7, upper=1e7):
@@ -37,9 +39,13 @@ def board_object(value, preview=False):
         require(not preview)
         require(number(value.get("x")) and number(value.get("y")))
         require(number(value.get("w"), 1, 20000) and number(value.get("h"), 1, 20000))
-        src = value.get("src")
-        require(isinstance(src, str) and len(src) <= 1_200_000 and IMAGE_SRC.fullmatch(src) is not None)
-        return {key: value[key] for key in ("type", "x", "y", "w", "h", "src")}
+        src, asset = value.get("src"), value.get("asset")
+        if asset is not None:
+            require(isinstance(asset, str) and ASSET_ID.fullmatch(asset))
+        else:
+            require(isinstance(src, str) and len(src) <= 1_200_000 and IMAGE_SRC.fullmatch(src))
+        keys = ("type", "x", "y", "w", "h", "asset" if asset is not None else "src")
+        return {key: value[key] for key in keys}
     require(kind in ("stroke", "shape") or (kind == "text" and not preview))
     color = value.get("color")
     require(isinstance(color, str) and re.fullmatch(r"#[a-fA-F0-9]{6}", color))
@@ -105,10 +111,10 @@ def operation(data):
 
 
 class App:
-    def __init__(self, store, secure=False, send_sms=None):
+    def __init__(self, store, secure=False, send_sms=None, messengers=None):
         self.store = store
         self.secure = secure
-        self.school = School(self, send_sms)
+        self.school = School(self, send_sms, messengers or Messengers())
         self.signal = threading.Condition()
         self.previews = {}
         self.cursors = {}
@@ -120,6 +126,7 @@ class App:
         self.live_seq = 0
         self.attempts = []
         self.login_lock = threading.Lock()
+        self.on_board_change = None
 
     def __call__(self, request, start):
         try:
@@ -174,6 +181,12 @@ class App:
 
     def access(self, db, request, board_id):
         board = db.execute("SELECT * FROM boards WHERE id=?", (board_id,)).fetchone()
+        root_id = self.store.board_root(db, board_id)
+        if board:
+            board = dict(board)
+            board["root"] = root_id
+            if root_id != board_id:
+                board["invite"] = db.execute("SELECT invite FROM boards WHERE id=?", (root_id,)).fetchone()["invite"]
         authorization = request.get("HTTP_AUTHORIZATION", "")
         if authorization:
             token = authorization.removeprefix("Bearer ")
@@ -184,7 +197,7 @@ class App:
         elif request.get("HTTP_X_DESK_ROLE") == "student":
             student = self.school.student(db, request)["id"]
             if not board or not db.execute("SELECT 1 FROM board_students WHERE board=? AND student=?",
-                                           (board_id, student)).fetchone():
+                                           (root_id, student)).fetchone():
                 raise ApiError(403, "Эта доска недоступна вашему аккаунту.")
             identity = "student:" + student
         else:
@@ -238,17 +251,23 @@ class App:
             with self.store.connect() as db:
                 self.teacher(db, request)
                 if method == "GET":
-                    rows = db.execute("SELECT id,title,updated FROM boards ORDER BY updated DESC,id")
+                    rows = db.execute("""SELECT b.id,b.title,b.updated FROM boards b
+                                      WHERE NOT EXISTS (SELECT 1 FROM lessons l WHERE l.id=b.id AND l.board!=b.id)
+                                      ORDER BY b.updated DESC,b.id""")
                     return self.json({"boards": [dict(row) for row in rows]})
                 title = self.title(self.body(request))
                 board = str(uuid.uuid4())
                 db.execute("INSERT INTO boards VALUES (?,?,?,?)", (board, title, secrets.token_urlsafe(32), int(time.time() * 1000)))
                 return self.json({"id": board}, 201)
+        asset_route = re.fullmatch(r"/api/boards/([^/]+)/assets(?:/([a-f0-9]{64}))?", path)
+        if asset_route and is_uuid(asset_route[1]):
+            if (method == "POST" and asset_route[2] is None) or (method == "GET" and asset_route[2]):
+                return self.asset(request, *asset_route.groups(), write=method == "POST")
         match = re.fullmatch(r"/api/boards/([^/]+)(?:/([^/]+))?", path)
         if not match or not is_uuid(match[1]):
             raise ApiError(404, "Страница не найдена.")
         board_id, action = match.groups()
-        if method in ("GET", "POST") and action in ("assignment", "notes", "homework"):
+        if method in ("GET", "POST") and action in ("assignment", "notes", "homework", "lessons"):
             return self.school.board(request, method, board_id, action)
         if method == "GET" and action == "sync":
             return self.sync(request, board_id)
@@ -258,6 +277,25 @@ class App:
             return self.change(request, board_id, action)
         raise ApiError(404, "Страница не найдена.")
 
+    def asset(self, request, board_id, asset, write):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            self.access(db, request, board_id)
+            if write:
+                length = request.get("CONTENT_LENGTH", "")
+                require(length.isascii() and length.isdecimal() and len(length) <= 7
+                        and 0 < int(length) <= MAX_IMAGE_BYTES, "Изображение превышает допустимый размер.")
+                mime = request.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower()
+                data = request["wsgi.input"].read(int(length))
+                return self.json({"asset": save_image(db, board_id, mime, data)}, 201)
+            row = db.execute("SELECT mime,data FROM board_assets WHERE board=? AND id=?", (board_id, asset)).fetchone()
+            if row is None:
+                raise ApiError(404, "Изображение не найдено.")
+            headers = [("Content-Type", row["mime"]), ("Cache-Control", "private, no-cache"), ("ETag", f'"{asset}"')]
+            if request.get("HTTP_IF_NONE_MATCH") == f'"{asset}"':
+                return 304, headers, b""
+            return 200, headers, row["data"]
+
     @staticmethod
     def title(payload):
         title = payload.get("title")
@@ -265,8 +303,11 @@ class App:
         return title.strip()
 
     def change(self, request, board_id, action):
-        payload = self.body(request)
+        return self.json(self.apply_change(request, board_id, action, self.body(request)))
+
+    def apply_change(self, request, board_id, action, payload, connection=None):
         with self.signal:
+            family = [board_id]
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE" if action not in ("preview", "presence") or "save_view" in payload else "BEGIN")
                 board, actor = self.access(db, request, board_id)
@@ -274,6 +315,7 @@ class App:
                     raise ApiError(403, "Это действие доступно преподавателю.")
                 result = {}
                 now = time.monotonic()
+                key = (board_id, self.live_actor(actor, connection))
                 if action == "name":
                     db.execute("UPDATE boards SET title=?,updated=? WHERE id=?",
                                (self.title(payload), int(time.time() * 1000), board_id))
@@ -284,34 +326,34 @@ class App:
                     self.live_seq += 1
                     result["grid"] = mode
                 elif action == "delete":
+                    family = self.store.board_family(db, board_id)
                     self.store.delete_board(db, board_id)
-                    self.previews = {k: v for k, v in self.previews.items() if k[0] != board_id}
-                    self.cursors = {k: v for k, v in self.cursors.items() if k[0] != board_id}
-                    self.lasers = {k: v for k, v in self.lasers.items() if k[0] != board_id}
-                    self.follows.pop(board_id, None)
-                    self.connections = {key: expiry for key, expiry in self.connections.items() if key[0] != board_id}
+                    for bucket in (self.previews, self.cursors, self.lasers, self.connections):
+                        for entry in [entry for entry in bucket if entry[0] in family]:
+                            del bucket[entry]
+                    for member in family:
+                        self.follows.pop(member, None)
                     self.live_seq += 1
                 elif action == "invite":
-                    db.execute("UPDATE boards SET invite=? WHERE id=?", (secrets.token_urlsafe(32), board_id))
-                    self.previews = {key: item for key, item in self.previews.items()
-                                     if key[0] != board_id or not key[1].startswith("guest:")}
-                    self.cursors = {key: item for key, item in self.cursors.items()
-                                    if key[0] != board_id or not key[1].startswith("guest:")}
-                    self.lasers = {key: item for key, item in self.lasers.items()
-                                   if key[0] != board_id or not key[1].startswith("guest:")}
-                    self.connections = {key: expiry for key, expiry in self.connections.items()
-                                        if key[0] != board_id or not key[1].startswith("guest:")}
+                    family = self.store.board_family(db, board["root"])
+                    invite = secrets.token_urlsafe(32)
+                    db.execute("UPDATE boards SET invite=? WHERE id=?", (invite, board["root"]))
+                    for bucket in (self.previews, self.cursors, self.lasers, self.connections):
+                        for entry in [entry for entry in bucket if entry[0] in family and entry[1].startswith("guest:")]:
+                            del bucket[entry]
+                    result["invite"] = invite
                     self.live_seq += 1
                 elif action == "operation":
                     op = operation(payload)
+                    for sub in op.get("ops", [op]):
+                        if sub.get("value"):
+                            sub["value"] = canonical_image(db, board_id, sub["value"])
                     result = self.store.apply(db, board_id, actor, op)
-                    key = (board_id, actor)
                     preview = self.previews.get(key)
                     if preview and preview["id"] == op.get("object"):
                         del self.previews[key]
                         self.live_seq += 1
                 elif action == "presence":
-                    key = (board_id, actor)
                     role = "teacher" if actor.startswith("teacher:") else "guest"
                     if "cursor" in payload:
                         pt = payload["cursor"]
@@ -343,21 +385,47 @@ class App:
                         if actor.startswith("teacher:"):
                             self.store.set_view(db, board_id, view_box(payload["save_view"]))
                 else:
-                    stroke = payload.get("item") if "item" in payload else payload.get("stroke")
-                    object_id = payload.get("id")
-                    require(is_uuid(object_id))
-                    value = board_object(stroke, preview=True) if stroke is not None else None
-                    key = (board_id, actor)
-                    if value is None:
-                        if self.previews.get(key, {}).get("id") == object_id:
-                            self.previews.pop(key)
-                    elif not db.execute("SELECT 1 FROM objects WHERE board=? AND id=?", (board_id, object_id)).fetchone():
-                        self.previews[key] = {"id": object_id, "value": value, "until": now + LIVE_WINDOW}
-                    self.live_seq += 1
-                if action == "invite":
-                    result["invite"] = db.execute("SELECT invite FROM boards WHERE id=?", (board["id"],)).fetchone()[0]
-            self.signal.notify_all()
-        return self.json(result)
+                    result = self.update_preview(db, key, payload, now)
+            for member in family:
+                self.notify_board(member)
+        return result
+
+    @staticmethod
+    def live_actor(actor, connection):
+        return f"{actor}:{connection}" if connection else actor
+
+    def notify_board(self, board_id):
+        self.signal.notify_all()
+        if self.on_board_change:
+            self.on_board_change(board_id)
+
+    def update_preview(self, db, key, payload, now):
+        object_id = payload.get("id")
+        require(is_uuid(object_id))
+        previous = self.previews.get(key)
+        if "offset" in payload:
+            offset, points = payload["offset"], payload.get("points")
+            require(type(offset) is int and 1 <= offset < 6000)
+            require(isinstance(points, list) and 1 <= len(points) <= 6000 - offset)
+            require(all(isinstance(p, list) and len(p) == 2 and all(number(n) for n in p) for p in points))
+            if (not previous or previous["id"] != object_id or previous["until"] <= now
+                    or previous["value"]["type"] != "stroke" or len(previous["value"]["points"]) != offset):
+                return {"preview_reset": object_id}
+            value = {**previous["value"], "points": previous["value"]["points"] + points}
+            self.previews[key] = {**previous, "value": value, "until": now + LIVE_WINDOW}
+        else:
+            item = payload.get("item", payload.get("stroke"))
+            if item is None:
+                if previous and previous["id"] == object_id:
+                    del self.previews[key]
+            else:
+                value = board_object(item, preview=True)
+                if not db.execute("SELECT 1 FROM objects WHERE board=? AND id=?", (key[0], object_id)).fetchone():
+                    self.previews[key] = {
+                        "id": object_id, "value": value, "until": now + LIVE_WINDOW, "revision": self.live_seq + 1,
+                    }
+        self.live_seq += 1
+        return {}
 
     @staticmethod
     def connection_id(request):
@@ -386,7 +454,7 @@ class App:
             self.departed[key] = now + PARTICIPANT_WINDOW
             if self.connections.pop(key, None) is not None:
                 self.live_seq += 1
-                self.signal.notify_all()
+                self.notify_board(board_id)
         return self.json({})
 
     def sync(self, request, board_id):
@@ -410,44 +478,102 @@ class App:
                         if key not in self.departed:
                             if key not in self.connections:
                                 self.live_seq += 1
-                                self.signal.notify_all()
+                                self.notify_board(board_id)
                             self.connections[key] = now + PARTICIPANT_WINDOW
                         heartbeat = False
                     version = f"{self.live_version}.{self.live_seq}"
-                    head = db.execute("SELECT COALESCE(MAX(seq),0) FROM operations WHERE board=?", (board_id,)).fetchone()[0]
-                    if after is None or after > head or not live.startswith(self.live_version + "."):
-                        result = {"objects": self.store.snapshot(db, board_id), "cursor": head}
-                        saved_view = self.store.get_view(db, board_id)
-                        if saved_view:
-                            result["view"] = saved_view
-                    else:
-                        rows = db.execute(
-                            "SELECT * FROM operations WHERE board=? AND seq>? ORDER BY seq LIMIT 200", (board_id, after),
-                        ).fetchall()
-                        result = {"events": [self.store.result(row) for row in rows], "cursor": rows[-1]["seq"] if rows else after}
+                    cursor = after if live.startswith(self.live_version + ".") else None
+                    result, _ = self.committed_state(db, board_id, cursor)
                     if "objects" in result or result["events"] or version != live or now >= deadline:
-                        result.update(
-                            schema=1, title=board["title"], grid=self.store.get_grid(db, board_id), live=version,
-                            participants=sum(key[0] == board_id for key in self.connections),
-                            previews=[{"id": item["id"], "value": item["value"]}
-                                      for (other_board, other_actor), item in self.previews.items()
-                                      if other_board == board_id and other_actor != actor],
-                            cursors=[{"role": item["role"], "point": item["point"]}
-                                     for (other_board, other_actor), item in self.cursors.items()
-                                     if other_board == board_id and other_actor != actor],
-                            lasers=[{"role": item["role"], "points": item["points"]}
-                                    for (other_board, other_actor), item in self.lasers.items()
-                                    if other_board == board_id and other_actor != actor],
-                        )
-                        follow = self.follows.get(board_id)
-                        if follow and not actor.startswith("teacher:"):
-                            result["follow"] = {k: follow[k] for k in ("id", "left", "top", "right", "bottom")}
-                        if actor.startswith("teacher:"):
-                            result["invite"] = board["invite"]
-                        elif actor.startswith("student:"):
-                            result["student"] = actor.split(":")[1]
+                        result.update(self.live_state(db, board, actor))
                         return self.json(result)
                 self.signal.wait(min(deadline - now, 0.8))
+
+    def committed_state(self, db, board_id, after):
+        head = db.execute("SELECT COALESCE(MAX(seq),0) FROM operations WHERE board=?", (board_id,)).fetchone()[0]
+        if after is None or after > head:
+            result = {"objects": self.store.snapshot(db, board_id), "cursor": head}
+            saved_view = self.store.get_view(db, board_id)
+            if saved_view:
+                result["view"] = saved_view
+        else:
+            rows = db.execute(
+                "SELECT * FROM operations WHERE board=? AND seq>? ORDER BY seq LIMIT ?",
+                (board_id, after, EVENT_BATCH),
+            ).fetchall()
+            result = {"events": [self.store.result(row) for row in rows], "cursor": rows[-1]["seq"] if rows else after}
+        return result, head
+
+    def live_state(self, db, board, actor, connection=None):
+        board_id = board["id"]
+        own = {actor, self.live_actor(actor, connection)}
+        def visible(bucket):
+            return [item for (bid, author), item in bucket.items() if bid == board_id and author not in own]
+
+        previews = []
+        for item in visible(self.previews):
+            preview = {"id": item["id"], "value": item["value"]}
+            if connection:
+                preview["revision"] = item["revision"]
+            previews.append(preview)
+        result = {
+            "schema": 1, "title": board["title"], "root": board["root"], "grid": self.store.get_grid(db, board_id),
+            "live": f"{self.live_version}.{self.live_seq}",
+            "participants": sum(key[0] == board_id for key in self.connections),
+            "previews": previews,
+            "cursors": [
+                {**({"id": digest(author)[:16]} if connection else {}), "role": item["role"], "point": item["point"]}
+                for (bid, author), item in self.cursors.items() if bid == board_id and author not in own
+            ],
+            "lasers": [{"role": item["role"], "points": item["points"]} for item in visible(self.lasers)],
+        }
+        follow = self.follows.get(board_id)
+        if follow and not actor.startswith("teacher:"):
+            result["follow"] = {k: follow[k] for k in ("id", "left", "top", "right", "bottom")}
+        if actor.startswith("teacher:"):
+            result["invite"] = board["invite"]
+        elif actor.startswith("student:"):
+            result["student"] = actor.split(":")[1]
+        return result
+
+    def socket_join(self, request, board_id, connection):
+        with self.signal, self.store.connect() as db:
+            _, actor = self.access(db, request, board_id)
+            self.connections[board_id, actor, connection] = time.monotonic() + PARTICIPANT_WINDOW
+            self.live_seq += 1
+            self.notify_board(board_id)
+            return actor
+
+    def socket_ping(self, request, board_id, connection):
+        with self.signal, self.store.connect() as db:
+            _, actor = self.access(db, request, board_id)
+            key = (board_id, actor, connection)
+            if key not in self.connections:
+                raise ApiError(408, "Соединение устарело.")
+            self.connections[key] = time.monotonic() + PARTICIPANT_WINDOW
+
+    def socket_state(self, request, board_id, connection, after):
+        with self.signal, self.store.connect() as db:
+            db.execute("BEGIN")
+            board, actor = self.access(db, request, board_id)
+            if (board_id, actor, connection) not in self.connections:
+                raise ApiError(408, "Соединение устарело.")
+            state, head = self.committed_state(db, board_id, after)
+            state.update(self.live_state(db, board, actor, connection))
+            return state, state["cursor"] < head
+
+    def socket_leave(self, board_id, actor, connection):
+        with self.signal:
+            key = (board_id, self.live_actor(actor, connection))
+            for bucket in (self.previews, self.cursors, self.lasers):
+                bucket.pop(key, None)
+            self.connections.pop((board_id, actor, connection), None)
+            self.live_seq += 1
+            self.notify_board(board_id)
+
+    def expire(self):
+        with self.signal:
+            self.prune_ephemeral(time.monotonic())
 
     def evict_students(self, board_id, keep_student=None):
         keep_prefix = f"student:{keep_student}:" if keep_student else None
@@ -464,27 +590,26 @@ class App:
                 changed = True
             if changed:
                 self.live_seq += 1
-            self.signal.notify_all()
+            self.notify_board(board_id)
 
     def prune_ephemeral(self, now):
-        changed = False
+        boards = set()
         for bucket in (self.previews, self.cursors, self.lasers):
-            expired = [key for key, item in bucket.items() if item["until"] <= now]
-            for key in expired:
+            for key in [key for key, item in bucket.items() if item["until"] <= now]:
                 del bucket[key]
-                changed = True
-        expired_follows = [bid for bid, item in self.follows.items() if item["until"] <= now]
-        for bid in expired_follows:
-            del self.follows[bid]
-            changed = True
+                boards.add(key[0])
+        for board in [board for board, item in self.follows.items() if item["until"] <= now]:
+            del self.follows[board]
+            boards.add(board)
         for key in [key for key, expiry in self.connections.items() if expiry <= now]:
             del self.connections[key]
-            changed = True
+            boards.add(key[0])
         for key in [key for key, expiry in self.departed.items() if expiry <= now]:
             del self.departed[key]
-        if changed:
+        if boards:
             self.live_seq += 1
-            self.signal.notify_all()
+            for board in boards:
+                self.notify_board(board)
 
     @staticmethod
     def static(method, path):
@@ -495,6 +620,7 @@ class App:
             "/canvas.js": ("canvas.js", "text/javascript"),
             "/storage.js": ("storage.js", "text/javascript"),
             "/school.js": ("school.js", "text/javascript"),
+            "/socket.js": ("socket.js", "text/javascript"),
             "/sw.js": ("sw.js", "text/javascript"),
         }
         if method == "GET" and (
@@ -509,4 +635,4 @@ class App:
 def create_app():
     secure = os.environ.get("DESK_SECURE") == "1"
     store = Store(os.environ.get("DESK_DB", "data/desk.sqlite3"), os.environ.get("DESK_PASSWORD"))
-    return App(store, secure, SmsRu.configured())
+    return App(store, secure, SmsRu.configured(), Messengers.configured())
