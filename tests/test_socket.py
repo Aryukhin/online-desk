@@ -127,6 +127,14 @@ class SocketTests(unittest.TestCase):
             with self.assertRaises(ConnectionClosed):
                 guest.recv(timeout=2)
 
+    def test_operations_extend_socket_lifetime_without_ping(self):
+        with patch("desk.web.PARTICIPANT_WINDOW", 0.8), self.open(client=self.teacher) as ws:
+            state(ws)
+            for _ in range(4):
+                time.sleep(0.3)
+                send(ws, "operation", data=put(stroke()), client=identity(), reply=identity())
+                self.assertEqual(receive(ws, lambda f: f["type"] == "ack")["result"]["status"], "applied")
+
     def test_missing_heartbeat_expires_connection(self):
         with self.open(client=self.teacher) as teacher:
             state(teacher)

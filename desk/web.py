@@ -24,7 +24,7 @@ SESSION = "desk_session"
 LIVE_WINDOW = 3
 LASER_WINDOW = 2
 FOLLOW_WINDOW = 15
-PARTICIPANT_WINDOW = 12
+PARTICIPANT_WINDOW = 60
 EVENT_BATCH = 200
 
 
@@ -305,7 +305,7 @@ class App:
     def change(self, request, board_id, action):
         return self.json(self.apply_change(request, board_id, action, self.body(request)))
 
-    def apply_change(self, request, board_id, action, payload, connection=None):
+    def apply_change(self, request, board_id, action, payload, connection=None, connection_actor=None):
         with self.signal:
             family = [board_id]
             with self.store.connect() as db:
@@ -315,6 +315,9 @@ class App:
                     raise ApiError(403, "Это действие доступно преподавателю.")
                 result = {}
                 now = time.monotonic()
+                if connection:
+                    # Replayed operations can have a different client ID than the socket.
+                    self.refresh_socket(board_id, connection_actor, connection, now)
                 key = (board_id, self.live_actor(actor, connection))
                 if action == "name":
                     db.execute("UPDATE boards SET title=?,updated=? WHERE id=?",
@@ -547,10 +550,13 @@ class App:
     def socket_ping(self, request, board_id, connection):
         with self.signal, self.store.connect() as db:
             _, actor = self.access(db, request, board_id)
-            key = (board_id, actor, connection)
-            if key not in self.connections:
-                raise ApiError(408, "Соединение устарело.")
-            self.connections[key] = time.monotonic() + PARTICIPANT_WINDOW
+            self.refresh_socket(board_id, actor, connection, time.monotonic())
+
+    def refresh_socket(self, board_id, actor, connection, now):
+        key = (board_id, actor, connection)
+        if key not in self.connections:
+            raise ApiError(408, "Соединение устарело.")
+        self.connections[key] = now + PARTICIPANT_WINDOW
 
     def socket_state(self, request, board_id, connection, after):
         with self.signal, self.store.connect() as db:
@@ -624,7 +630,7 @@ class App:
             "/sw.js": ("sw.js", "text/javascript"),
         }
         if method == "GET" and (
-            path in files or path in ("/students", "/student", "/student/register")
+            path in files or path in ("/teacher", "/students", "/student", "/student/register")
             or re.fullmatch(r"/(?:board|join|student/board)/[a-f0-9-]{36}", path)
         ):
             name, mime = files.get(path, files["/"])

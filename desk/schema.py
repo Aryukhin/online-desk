@@ -1,4 +1,4 @@
-DATABASE_VERSION = 5
+DATABASE_VERSION = 6
 
 SCHOOL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -93,5 +93,11 @@ MIGRATIONS = {
             expires INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX student_telegram_chat ON students(telegram_chat);
+    """,
+    6: """
+        CREATE TABLE password_reset_requests (
+            id TEXT PRIMARY KEY,
+            student TEXT NOT NULL UNIQUE REFERENCES students(id) ON DELETE CASCADE
+        );
     """,
 }

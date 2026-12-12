@@ -63,6 +63,7 @@ function entrance(title, note, login = false, retry = false) {
   show("login", login);
   show("student-login", false);
   show("student-register", false);
+  show("student-recovery", false);
   show("login-switch", login);
   el("login-switch").textContent = "Вход для ученика";
   el("login-switch").href = "/student";
@@ -125,24 +126,27 @@ el("login").onsubmit = async (event) => {
   }
 };
 
-function createBoard() {
+function createBoard(student = null) {
+  let id;
   editTitle({
     title: "Новая доска",
+    value: student?.name || "",
     action: async (title) => {
-      const { id } = await api("/api/boards", { title });
+      if (!id) ({ id } = await api("/api/boards", { title }));
+      if (student) await api("/api/boards/" + id + "/assignment", { student: student.id }, { "X-Desk-Client": getClientId() });
       location.assign("/board/" + id);
     },
   });
 }
 
-el("empty-create").onclick = el("new-board").onclick = createBoard;
+el("empty-create").onclick = el("new-board").onclick = () => createBoard();
 el("logout").onclick = async () => {
   try {
     await api("/api/logout", {});
     localStorage.removeItem("desk-teacher-session");
     await start();
   } catch (error) {
-    feedback(path[1] === "students" ? "roster-error" : "library-error", error.status ? error.message : "Нет связи с сервером.");
+    feedback("teacher-error", error.status ? error.message : "Нет связи с сервером.");
   }
 };
 
@@ -184,16 +188,13 @@ function promptDeleteBoard(board) {
 
 async function dashboard() {
   try {
-    const { boards } = await api("/api/boards");
-    enableTeacherCache();
-    show("entrance", false);
-    show("dashboard");
-    show("board-library");
-    show("student-roster", false);
-    el("nav-boards").setAttribute("aria-current", "page");
-    el("nav-students").removeAttribute("aria-current");
+    const { items: boards, more } = await school.cabinet(true, "boards", school.filterValues());
+    school.showTeacher("boards");
+    school.listFilters("board-filters", "boards", [["q", "Название доски"], ["person", "Ученик"]], more);
     feedback("library-error", "");
     show("empty", !boards.length);
+    el("empty").querySelector("h2").textContent = location.search.includes("q=") || location.search.includes("person=")
+      ? "Доски по этим условиям не найдены" : "Пока нет досок";
     const format = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
     el("board-list").replaceChildren(...boards.map((board) => {
       const wrap = document.createElement("div");
@@ -201,10 +202,6 @@ async function dashboard() {
       const link = document.createElement("a");
       link.className = "board-card";
       link.href = "/board/" + board.id;
-      const preview = document.createElement("span");
-      preview.className = "card-preview";
-      preview.setAttribute("aria-hidden", "true");
-      preview.textContent = "∿";
       const info = document.createElement("span");
       info.className = "card-info";
       const title = document.createElement("strong");
@@ -212,14 +209,16 @@ async function dashboard() {
       const updated = document.createElement("time");
       updated.dateTime = new Date(board.updated).toISOString();
       updated.textContent = format.format(board.updated);
-      info.append(title, updated);
-      link.append(preview, info);
+      const owner = document.createElement("small");
+      owner.textContent = board.student_name || "Без ученика";
+      info.append(title, owner, updated);
+      link.append(info);
       const del = document.createElement("button");
       del.type = "button";
       del.className = "board-delete";
       del.title = "Удалить доску";
       del.setAttribute("aria-label", `Удалить доску ${board.title}`);
-      del.textContent = "×";
+      del.textContent = "Удалить";
       del.onclick = (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -231,13 +230,16 @@ async function dashboard() {
       notes.textContent = "Заметки";
       notes.setAttribute("aria-label", "Заметки к доске " + board.title);
       notes.onclick = () => school.editNotes(board, (error) => feedback("library-error", error));
-      wrap.append(link, del, notes);
+      const actions = document.createElement("div");
+      actions.className = "cabinet-row-actions";
+      actions.append(notes, del);
+      wrap.append(link, actions);
       return wrap;
     }));
   } catch (error) {
     if (error.status === 401) {
       localStorage.removeItem("desk-teacher-session");
-      entrance("Доска для уроков", "Войдите, чтобы открыть свои доски.", true);
+      entrance("Кабинет преподавателя", "Войдите, чтобы открыть свои доски.", true);
     } else {
       entrance("Сервер недоступен", "Не удалось загрузить список досок.", false, true);
     }
@@ -429,10 +431,10 @@ class Workspace {
     }
     if (this.teacher && !this.cacheKey) this.cacheKey = this.id + ":" + enableTeacherCache();
     const reconnecting = !this.connected;
+    const opening = !this.shown;
     this.connected = true;
-    const changed = state.objects || state.events?.some((event) => event.change || event.changes)
-      || state.title !== this.title;
-    this.accept(state);
+    const titleChanged = state.title !== this.title;
+    const changed = this.accept(state);
     this.ready();
     if (reconnecting) this.canvas.retryImages();
     this.applyInitialView(state.view);
@@ -446,8 +448,9 @@ class Workspace {
       this.saveLocalCamera();
       notice("Преподаватель показал свой экран.");
     }
-    this.render(Boolean(changed));
-    if (changed) this.scheduleCache();
+    this.render(changed);
+    if (opening) this.saveCache();
+    else if (changed || titleChanged || reconnecting) this.scheduleCache();
     if (reconnecting && this.activePreview) this.sendPreview();
     void this.flush();
   }
@@ -460,6 +463,7 @@ class Workspace {
     this.previews = [];
     this.cursors = [];
     this.lasers = [];
+    if (this.shown && this.cacheTimer && !this.canvas.drag) this.saveCache();
     if (!this.shown && this.cacheKey) {
       const saved = await storage.snapshot(this.cacheKey).catch(() => null);
       if (this.connected || this.stopped) return;
@@ -518,7 +522,10 @@ class Workspace {
       school.requireStudent();
     } else if (error.status === 401 && this.teacher) {
       localStorage.removeItem("desk-teacher-session");
-      entrance("Доска для уроков", "Войдите, чтобы открыть доску.", true);
+      void api("/api/student").then(
+        () => location.replace("/student/board/" + this.id + location.search),
+        () => entrance("Доска для уроков", "Войдите, чтобы открыть доску.", true),
+      );
     } else {
       entrance(this.guest || this.student ? "Доска недоступна" : "Не удалось открыть доску", error.message);
       if (this.student) {
@@ -533,11 +540,16 @@ class Workspace {
   }
 
   accept(state) {
+    let changed = Boolean(state.objects);
     if (state.objects) {
       this.base = new Map(state.objects.map((item) => [item.id, item]));
       this.observed.clear();
     } else {
-      for (const event of state.events) this.apply(event);
+      for (const event of state.events) {
+        const applied = this.apply(event);
+        // The ack will reconcile the operation with the optimistic queue.
+        if (applied && event.id !== this.queue[0]?.op.id) changed = true;
+      }
     }
     if (state.cursor !== undefined) this.cursor = state.cursor;
     this.participants = state.participants;
@@ -547,30 +559,47 @@ class Workspace {
     this.previews = state.previews || [];
     this.cursors = state.cursors || [];
     this.lasers = state.lasers || [];
+    return changed;
   }
 
   apply({ seq, change, changes }) {
     const list = changes || (change ? [change] : []);
+    let changed = false;
     for (const item of list) {
       if (!item || seq <= (this.observed.get(item.id) || 0)) continue;
+      changed = true;
       this.observed.set(item.id, seq);
       if (item.value === null) this.base.delete(item.id);
       else this.base.set(item.id, item);
     }
+    return changed;
   }
 
   scheduleCache() {
-    if (!this.cacheKey || this.localUnavailable || this.stopped || this.cacheTimer) return;
+    if (!this.cacheKey || this.localUnavailable || this.stopped) return;
+    clearTimeout(this.cacheTimer);
     this.cacheTimer = setTimeout(() => {
       this.cacheTimer = null;
       if (this.stopped || this.localUnavailable) return;
-      const confirmed = this.confirmed.splice(0);
-      void storage.saveSnapshot(this.cacheKey, { title: this.title, objects: [...this.base.values()] }, confirmed)
-        .catch(() => {
-          this.localUnavailable = true;
-          this.render(false);
-        });
-    }, 140);
+      if (this.canvas?.drag?.kind === "stroke" || this.localWrites) {
+        this.scheduleCache();
+        return;
+      }
+      this.saveCache();
+    }, 1500);
+  }
+
+  saveCache() {
+    clearTimeout(this.cacheTimer);
+    this.cacheTimer = null;
+    if (!this.cacheKey || this.localUnavailable || this.stopped) return;
+    const confirmed = this.confirmed.splice(0);
+    void storage.saveSnapshot(this.cacheKey, { title: this.title, objects: [...this.base.values()] }, confirmed)
+      .catch(() => {
+        this.localUnavailable = true;
+        if (!this.stopped) notice("Браузер не смог сохранить копию доски на устройстве.");
+        this.render(false);
+      });
   }
 
   ready() {
@@ -579,7 +608,10 @@ class Workspace {
     show("entrance", false);
     show("workspace");
     show("back", !this.guest);
-    el("back").href = this.student ? "/student" : "/";
+    const role = this.student ? "student" : "teacher";
+    const previous = sessionStorage.getItem("desk-cabinet-" + role);
+    el("back").href = previous && /^\/(?:student|teacher|students)(?:\?|$)/.test(previous)
+      ? previous : (this.student ? "/student?section=lessons" : "/teacher?section=boards");
     el("back").textContent = this.student ? "Мои уроки" : "Мои доски";
     show("rename", this.teacher);
     show("share", this.teacher);
@@ -620,19 +652,24 @@ class Workspace {
 
   render(rebuild = true) {
     if (!this.shown || this.stopped) return;
-    if (rebuild) this.renderObjects();
-    this.canvas.content(this.canvas.objects, this.previews, this.cursors, this.lasers);
+    const objects = rebuild ? this.renderObjects() : this.canvas.objects;
+    this.canvas.content(objects, this.previews, this.cursors, this.lasers);
     this.renderParticipants();
     if (el("board-title").textContent !== this.title) {
       el("board-title").textContent = this.title;
       document.title = this.title + " · Онлайн-доска";
     }
     const [state, label] = !this.connected || !navigator.onLine
-      ? ["offline", this.localUnavailable ? "Нет связи · локальное сохранение недоступно" : "Нет связи"]
+      ? ["offline", "Нет связи"]
       : this.queue.length ? ["working", "Сохранение…"] : ["saved", "Сохранено"];
-    if (el("status").textContent !== label) {
-      el("status").dataset.state = state;
-      el("status").textContent = label;
+    const status = el("status");
+    const detail = state === "offline" && this.localUnavailable
+      ? "Нет связи · локальное сохранение недоступно" : label;
+    if (status.title !== detail) status.title = detail;
+    if (status.getAttribute("aria-label") !== detail) status.setAttribute("aria-label", detail);
+    if (status.textContent !== label) {
+      status.dataset.state = state;
+      status.textContent = label;
     }
   }
 
@@ -700,8 +737,23 @@ class Workspace {
       }
     }
 
-    const ordered = [...objects].sort((a, b) => a[1].position - b[1].position);
-    this.canvas.objects = new Map(ordered);
+    const ordered = [...objects.values()];
+    if (ordered.some((item, index) => index > 0 && item.position < ordered[index - 1].position)) {
+      ordered.sort((a, b) => a.position - b.position);
+    }
+    const previous = this.canvas.objects;
+    const entries = previous.values();
+    let sceneChanged = previous.size !== ordered.length;
+    for (const item of ordered) {
+      const old = entries.next().value;
+      if (old?.id !== item.id || old.revision !== item.revision ||
+          (item.value.type === "image" && old.value.asset !== item.value.asset)) {
+        sceneChanged = true;
+      }
+    }
+    if (sceneChanged) return new Map(ordered.map((item) => [item.id, item]));
+    for (const item of ordered) previous.set(item.id, item);
+    return previous;
   }
 
   record(kind, fields = {}) {
@@ -709,7 +761,14 @@ class Workspace {
     const item = { board: this.id + ":" + this.scope, actor: this.client, op: { id: uid(), kind, ...fields } };
     this.queue.push(item);
     this.localWrites++;
-    this.render();
+    if (this.cacheTimer) this.scheduleCache();
+    const newStroke = kind === "put" && fields.expected === null && fields.value?.type === "stroke"
+      && !this.canvas.objects.has(fields.object);
+    if (newStroke) {
+      this.canvas.addStroke({ id: fields.object, value: fields.value, revision: item.op.id,
+        position: Number.MAX_SAFE_INTEGER });
+    }
+    this.render(!newStroke);
     this.writeChain = this.writeChain.then(async () => {
       try {
         item.index = await storage.enqueue(item);
@@ -782,7 +841,7 @@ class Workspace {
       }
     } finally {
       this.saving = false;
-      this.render();
+      this.render(false);
     }
   }
 
@@ -1193,7 +1252,7 @@ class Workspace {
   }
 }
 
-const school = setupSchool({ api, getClientId, entrance, teacherSession: enableTeacherCache });
+const school = setupSchool({ api, getClientId, entrance, teacherSession: enableTeacherCache, createBoard });
 
 function lessonUrl(id, student, guest, token) {
   const prefix = guest ? "/join/" : student ? "/student/board/" : "/board/";
@@ -1202,8 +1261,13 @@ function lessonUrl(id, student, guest, token) {
 
 async function start() {
   switch (location.pathname) {
-    case "/": return dashboard();
+    case "/teacher": {
+      const section = new URLSearchParams(location.search).get("section");
+      return section === "boards" ? dashboard()
+        : school.teacherPortal(["homework", "profile", "lessons"].includes(section) ? section : "today");
+    }
     case "/students": return school.roster();
+    case "/":
     case "/student": return school.portal();
     case "/student/register": return school.register();
   }
@@ -1236,7 +1300,19 @@ if (path[1] === "join" || location.pathname === "/student/register") {
   window.addEventListener("hashchange", () => location.reload());
 }
 
+if (["/", "/student", "/teacher", "/students"].includes(location.pathname)) {
+  const role = ["/teacher", "/students"].includes(location.pathname) ? "teacher" : "student";
+  const url = (location.pathname === "/" ? "/student" : location.pathname) + location.search;
+  const scrollKey = "desk-scroll:" + url;
+  sessionStorage.setItem("desk-cabinet-" + role, url);
+  window.addEventListener("pagehide", () => sessionStorage.setItem(scrollKey, String(window.scrollY)));
+  window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+  start().then(() => window.scrollTo(0, Number(sessionStorage.getItem(scrollKey)) || 0))
+    .catch(() => entrance("Кабинет недоступен", "Повторите попытку.", false, true));
+} else {
+  void start().catch(() => entrance("Не удалось открыть доску", "Обновите страницу и попробуйте ещё раз.", false, true));
+}
+
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
-void start().catch(() => entrance("Не удалось открыть доску", "Обновите страницу и попробуйте ещё раз.", false, true));

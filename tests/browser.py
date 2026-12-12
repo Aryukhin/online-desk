@@ -61,8 +61,10 @@ def pixel(page, point, hex_color, present=True):
             const canvas = document.getElementById("canvas");
             if (!canvas.clientWidth || !canvas.width) return false;
             const scale = canvas.width / canvas.clientWidth;
-            const data = canvas.getContext("2d").getImageData(Math.round(x*scale), Math.round(y*scale), 1, 1).data;
-            const match = data[3] > 170 && rgb.every((part,i) => Math.abs(part - data[i]) < 12);
+            const match = [canvas, document.getElementById("canvas-overlay")].some((layer) => {
+                const data = layer.getContext("2d").getImageData(Math.round(x*scale), Math.round(y*scale), 1, 1).data;
+                return data[3] > 170 && rgb.every((part,i) => Math.abs(part - data[i]) < 12);
+            });
             return match === present;
         }""",
         arg=[*point, rgb, present],
@@ -101,11 +103,12 @@ def check_navigation_gestures(browser, url):
     cdp = context.new_cdp_session(page)
     sockets = []
     page.on("websocket", lambda socket: sockets.append(socket))
-    page.goto(url)
+    page.goto(url + "/teacher")
     page.get_by_label("Пароль преподавателя").fill(PASSWORD)
     page.get_by_role("button", name="Войти").click()
+    page.get_by_role("link", name="Мои доски").click()
     page.get_by_role("button", name="Новая доска").click()
-    page.get_by_label("Название").fill("Жесты")
+    page.get_by_label("Название", exact=True).fill("Жесты")
     page.get_by_role("button", name="Сохранить", exact=True).click()
     saved(page)
     gestures = page.get_by_role("button", name="Жесты", exact=True)
@@ -150,8 +153,13 @@ def check_navigation_gestures(browser, url):
     page.get_by_role("button", name="Ластик", exact=True).click()
     draw_with_stylus(cdp, page, (330, 160), (350, 160))
     page.get_by_role("button", name="Перо", exact=True).click()
-    page.wait_for_timeout(300)
     expect(gestures).to_have_attribute("aria-pressed", "false")
+    drag_with_touch(cdp, page, (x + 75, y + 55), (x - 5, y + 95))
+    assert image_is(state(page, board), (x, y))
+    pixel(page, (x + image["w"] + 20, y + 45), "#e89f26")
+    page.wait_for_timeout(750)
+    touch(cdp, page, "touchStart", (x + 75, y + 55))
+    touch(cdp, page, "touchEnd")
     drag_with_touch(cdp, page, (x + 75, y + 55), (x - 5, y + 95))
     x, y = x - 80, y + 40
     verify(page, board, lambda data: image_is(data, (x, y)))
@@ -220,7 +228,7 @@ def check_navigation_gestures(browser, url):
     verify(page, board, lambda data: len(data["objects"]) == 7)
 
     # Add a second finger during an image gesture. Pinch must take over without moving the image.
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(750)
     first, second = (x + 105, y + 40), (x + 165, y + 40)
     touch(cdp, page, "touchStart", first)
     touch(cdp, page, "touchStart", first, second)
@@ -229,12 +237,12 @@ def check_navigation_gestures(browser, url):
     expect(page.locator("#zoom-reset")).not_to_have_text("100%")
     assert image_is(state(page, board), (x, y))
 
-    # A new pen contact can arrive before the first pointerup is delivered.
+    # Safari may reject capture, then cancel a dot or lose capture mid-stroke.
     page.evaluate("""() => {
         const canvas = document.getElementById("canvas");
         const rect = canvas.getBoundingClientRect();
         const previousCapture = canvas.setPointerCapture;
-        canvas.setPointerCapture = () => {};
+        canvas.setPointerCapture = () => { throw new DOMException("Inactive pointer", "NotFoundError"); };
         const send = (type, pointerId, x, y) => canvas.dispatchEvent(new PointerEvent(type, {
             pointerId, pointerType: "pen", button: type === "pointermove" ? -1 : 0,
             buttons: type === "pointerup" ? 0 : 1, clientX: rect.left + x, clientY: rect.top + y,
@@ -243,13 +251,23 @@ def check_navigation_gestures(browser, url):
             send("pointerdown", 51, 350, 375);
             send("pointermove", 51, 415, 375);
             send("pointerdown", 52, 350, 400);
+            send("lostpointercapture", 52, 350, 400);
             send("pointermove", 52, 415, 400);
-            send("pointerup", 52, 415, 400);
+            send("pointerup", 52, 435, 400);
+            send("pointerdown", 53, 350, 425);
+            send("pointercancel", 53, 350, 425);
         } finally {
             canvas.setPointerCapture = previousCapture;
         }
     }""")
-    verify(page, board, lambda data: len(data["objects"]) == 9)
+    def recovered(data):
+        strokes = [item["value"]["points"] for item in data["objects"] if item["value"]["type"] == "stroke"]
+        return len(data["objects"]) == 10 and [len(points) for points in strokes[-3:]] == [2, 3, 1]
+
+    verify(page, board, recovered)
+    page.reload()
+    saved(page)
+    verify(page, board, recovered)
 
     page.route(upload_url, lambda route: route.fulfill(
         status=403, content_type="text/html", body="<h1>Forbidden</h1>",
@@ -278,16 +296,17 @@ def main():
         teacher.on("pageerror", lambda error: errors.append(str(error)))
         guest.on("pageerror", lambda error: errors.append(str(error)))
 
-        teacher.goto(url)
+        teacher.goto(url + "/teacher")
         teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
         teacher.get_by_role("button", name="Войти").click()
+        teacher.get_by_role("link", name="Мои доски").click()
         teacher.get_by_role("button", name="Новая доска").click()
-        teacher.get_by_label("Название").fill("Алгебра")
+        teacher.get_by_label("Название", exact=True).fill("Алгебра")
         teacher.get_by_role("button", name="Сохранить", exact=True).click()
         saved(teacher)
         expect(teacher.get_by_role("button", name="Жесты", exact=True)).to_have_attribute("aria-pressed", "false")
         teacher.get_by_role("button", name="Переименовать доску").click()
-        teacher.get_by_label("Название").fill("Алгебра · уравнения")
+        teacher.get_by_label("Название", exact=True).fill("Алгебра · уравнения")
         teacher.get_by_role("button", name="Сохранить", exact=True).click()
         expect(teacher.locator("#board-title")).to_have_text("Алгебра · уравнения")
         teacher.get_by_role("button", name="Ссылка ученику").click()

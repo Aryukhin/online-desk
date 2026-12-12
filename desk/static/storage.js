@@ -31,6 +31,7 @@ async function transaction(store, mode, action) {
 
 export const snapshot = (board) => transaction("boards", "readonly", (store) => store.get(board));
 export async function saveSnapshot(board, state, confirmed) {
+  if (!confirmed.length) return transaction("boards", "readwrite", (store) => store.put(state, board));
   const db = await openStorage();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(["boards", "queue"], "readwrite");

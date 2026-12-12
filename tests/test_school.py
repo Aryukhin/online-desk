@@ -119,16 +119,64 @@ class SchoolTests(unittest.TestCase):
         self.assert_http(403, lambda: self.student.call(self.path + "/sync"))
         self.assertEqual(len(guest.call(self.path + "/sync")["objects"]), 1)
 
+    def test_cabinet_filters_pagination_and_permissions(self):
+        cabinet = "/api/students/cabinet"
+        student_cabinet = "/api/student/cabinet"
+        self.teacher.call(self.path + "/name", {"title": "Алгебра"})
+        self.task(int(time.time()) + 7200)
+        self.assert_http(401, lambda: self.student.call(cabinet + "?section=boards"))
+        self.assert_http(400, lambda: self.student.call(student_cabinet + "?section=students"))
+        for index in range(25):
+            self.teacher.call("/api/boards", {"title": f"Board {index:02d}"})
+        page = self.teacher.call(cabinet + "?section=boards")
+        self.assertEqual(len(page["items"]), 24)
+        self.assertTrue(page["more"])
+        last = self.teacher.call(cabinet + "?section=boards&page=2")
+        self.assertEqual(len(last["items"]), 2)
+        self.assertFalse(last["more"])
+        filtered = self.teacher.call(cabinet + "?section=boards&q=%D0%90%D0%9B%D0%93%D0%95%D0%91%D0%A0%D0%90")
+        self.assertEqual([item["id"] for item in filtered["items"]], [self.board])
+        owned = self.student.call(student_cabinet + "?section=boards&person=other")
+        self.assertEqual([item["id"] for item in owned["items"]], [self.board])
+        summary = self.student.call(student_cabinet)
+        self.assertEqual(summary["recent"]["id"], self.board)
+        self.assertEqual(summary["homework"][0]["text"], "Решить упражнение 7")
+        self.teacher.call(self.path + "/assignment", {"student": None})
+        self.assertEqual(self.student.call(student_cabinet + "?section=homework")["items"], [])
+
     def test_registration_token_is_one_time_and_reset_revokes_student_sessions(self):
         token = self.teacher.call("/api/students/" + self.alice + "/enrollment", {})["token"]
         new_client = Client(self.base, role="student")
-        new_client.call("/api/student/register", {"password": "another-passphrase", "token": token})
+        self.assert_http(400, lambda: new_client.call("/api/student/register", {"password": "Passw0r", "token": token}))
+        new_client.call("/api/student/register", {"password": "Passw0rd", "token": token})
         self.assert_http(410, lambda: Client(self.base).call("/api/student/register", {"password": PASSWORD, "token": token}))
         self.assert_http(401, lambda: self.student.call("/api/student"))
         self.assert_http(401, lambda: self.student.call("/api/student/login", {"username": "alice", "password": PASSWORD}))
         new_client.call("/api/student/logout", {})
-        new_client.call("/api/student/login", {"username": "alice", "password": "another-passphrase"})
+        new_client.call("/api/student/login", {"username": "alice", "password": "Passw0rd"})
         self.assertEqual(new_client.call("/api/student")["student"]["id"], self.alice)
+
+    def test_password_reset_requests_use_teacher_approval(self):
+        anonymous = Client(self.base)
+        request = "/api/student/password-reset"
+        self.assertEqual(anonymous.call(request, {"username": "alice"}), anonymous.call(request, {"username": "unknown"}))
+        reset = self.teacher.call("/api/students")["students"][0]["password_reset"]
+        anonymous.call(request, {"username": "alice"})
+        self.assertEqual(self.teacher.call("/api/students")["students"][0]["password_reset"], reset)
+        path = "/api/students/password-resets/" + reset
+        self.assert_http(401, lambda: self.student.call(path, {"action": "approve"}))
+        self.assertEqual(self.teacher.call(path, {"action": "reject"}), {})
+        self.assert_http(404, lambda: self.teacher.call(path, {"action": "approve"}))
+        self.assertIsNone(self.teacher.call("/api/students")["students"][0]["password_reset"])
+
+        anonymous.call(request, {"username": "alice"})
+        reset = self.teacher.call("/api/students")["students"][0]["password_reset"]
+        token = self.teacher.call("/api/students/password-resets/" + reset, {"action": "approve"})["token"]
+        self.assertEqual(self.student.call("/api/student")["student"]["id"], self.alice)
+        payload = {"token": token, "password": "Newpass8"}
+        anonymous.call("/api/student/register", payload)
+        self.assert_http(410, lambda: Client(self.base).call("/api/student/register", payload))
+        self.assert_http(401, lambda: self.student.call("/api/student"))
 
     def test_notes_are_private_versioned_and_removed_with_the_board(self):
         self.assertEqual(self.teacher.call(self.path + "/notes"), {"text": "", "revision": None})

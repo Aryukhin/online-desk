@@ -5,9 +5,10 @@ import time
 import uuid
 from datetime import date
 
+from .cabinet import cabinet_data
 from .protocol import TOKEN, ApiError, is_uuid, require, text_field
 from .sms import SmsError
-from .store import SESSION_AGE, check_password, digest, password_record
+from .store import PASSWORD_MIN_LENGTH, SESSION_AGE, check_password, digest, password_record
 
 
 STUDENT_COOKIE = "desk_student"
@@ -18,10 +19,10 @@ ENROLLMENT_AGE = 3 * 86400
 CODE_AGE = 10 * 60
 
 
-def student_session(db, student):
+def student_session(db, student, previous):
     token = secrets.token_urlsafe(32)
     now = int(time.time())
-    db.execute("DELETE FROM student_sessions WHERE expires<=?", (now,))
+    db.execute("DELETE FROM student_sessions WHERE token=? OR expires<=?", (previous, now))
     db.execute("INSERT INTO student_sessions VALUES (?,?,?)", (digest(token), student, now + SESSION_AGE))
     return token
 
@@ -48,10 +49,17 @@ class School:
         return row
 
     def route(self, request, method, path):
+        if path in ("/api/students/cabinet", "/api/student/cabinet") and method == "GET":
+            return self.cabinet(request, teacher=path.startswith("/api/students/"))
         if path == "/api/students" and method in ("GET", "POST"):
             return self.roster(request, method)
         if path in ("/api/student/login", "/api/student/register", "/api/student/logout") and method == "POST":
             return self.account(request, path.rsplit("/", 1)[1])
+        if path == "/api/student/password-reset" and method == "POST":
+            return self.request_reset(request)
+        reset = re.fullmatch(r"/api/students/password-resets/([^/]+)", path)
+        if reset and is_uuid(reset[1]) and method == "POST":
+            return self.resolve_reset(request, reset[1])
         if path == "/api/student" and method == "GET":
             return self.portal(request)
         if path == "/api/student/notifications" and method == "POST":
@@ -71,7 +79,8 @@ class School:
             with self.store.connect() as db:
                 self.app.teacher(db, request)
                 rows = db.execute(
-                    "SELECT id,name,username,password IS NOT NULL AS active FROM students ORDER BY name,id"
+                    """SELECT s.id,s.name,s.username,s.password IS NOT NULL AS active,r.id AS password_reset
+                       FROM students s LEFT JOIN password_reset_requests r ON r.student=s.id ORDER BY s.name,s.id"""
                 )
                 return self.app.json({"students": [dict(row) for row in rows]})
         data = self.app.body(request)
@@ -111,16 +120,45 @@ class School:
             )
         return self.app.json({})
 
+    @staticmethod
+    def issue_enrollment(db, student):
+        token = secrets.token_urlsafe(32)
+        update = db.execute("UPDATE students SET enrollment=?,enrollment_until=? WHERE id=?",
+                            (digest(token), int(time.time()) + ENROLLMENT_AGE, student))
+        if update.rowcount == 0:
+            raise ApiError(404, "Ученик не найден.")
+        return token
+
     def enrollment(self, request, student):
         self.app.body(request)
-        token = secrets.token_urlsafe(32)
         with self.store.connect() as db:
             self.app.teacher(db, request)
-            update = db.execute("UPDATE students SET enrollment=?,enrollment_until=? WHERE id=?",
-                                (digest(token), int(time.time()) + ENROLLMENT_AGE, student))
-            if update.rowcount == 0:
-                raise ApiError(404, "Ученик не найден.")
+            token = self.issue_enrollment(db, student)
         return self.app.json({"token": token})
+
+    def request_reset(self, request):
+        username = self.app.body(request).get("username")
+        require(isinstance(username, str) and USERNAME.fullmatch(username), "Проверьте логин ученика.")
+        with self.store.connect() as db:
+            db.execute(
+                """INSERT INTO password_reset_requests (id,student)
+                   SELECT ?,id FROM students WHERE username=? AND password IS NOT NULL
+                   ON CONFLICT(student) DO NOTHING""",
+                (str(uuid.uuid4()), username),
+            )
+        return self.app.json({})
+
+    def resolve_reset(self, request, reset):
+        action = self.app.body(request).get("action")
+        require(action in ("approve", "reject"))
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.app.teacher(db, request)
+            row = db.execute("DELETE FROM password_reset_requests WHERE id=? RETURNING student", (reset,)).fetchone()
+            if row is None:
+                raise ApiError(404, "Запрос уже обработан.")
+            token = self.issue_enrollment(db, row["student"]) if action == "approve" else None
+        return self.app.json({"token": token} if token else {})
 
     def account(self, request, action):
         data = self.app.body(request)
@@ -130,12 +168,15 @@ class School:
             return self.app.json({}, headers=[self.app.cookie("", 0, STUDENT_COOKIE)])
         password = data.get("password")
         require(text_field(password, 256), "Введите пароль.")
-        token = self.register(data.get("token"), password) if action == "register" else self.login(data.get("username"), password)
+        previous = self.app.session_key(request, STUDENT_COOKIE)
+        token = (self.register(data.get("token"), password, previous) if action == "register"
+                 else self.login(data.get("username"), password, previous))
         return self.app.json({}, headers=[self.app.cookie(token, SESSION_AGE, STUDENT_COOKIE)])
 
-    def register(self, token, password):
+    def register(self, token, password, previous):
         require(isinstance(token, str) and TOKEN.fullmatch(token), "Проверьте ссылку для регистрации.")
-        require(len(password) >= 12, "Пароль должен содержать не менее 12 символов.")
+        require(len(password) >= PASSWORD_MIN_LENGTH,
+                f"Пароль должен содержать не менее {PASSWORD_MIN_LENGTH} символов.")
         key = digest(token)
         with self.store.connect() as db:
             row = db.execute("SELECT id FROM students WHERE enrollment=? AND enrollment_until>?",
@@ -152,9 +193,10 @@ class School:
             if result.rowcount == 0:
                 raise ApiError(410, "Ссылка истекла или уже использована. Попросите преподавателя выдать новую.")
             db.execute("DELETE FROM student_sessions WHERE student=?", (row["id"],))
-            return student_session(db, row["id"])
+            db.execute("DELETE FROM password_reset_requests WHERE student=?", (row["id"],))
+            return student_session(db, row["id"], previous)
 
-    def login(self, username, password):
+    def login(self, username, password, previous):
         require(isinstance(username, str) and USERNAME.fullmatch(username), "Проверьте логин ученика.")
         with self.login_lock, self.store.connect() as db:
             now = time.monotonic()
@@ -169,7 +211,24 @@ class School:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM students WHERE id=? AND password=?", (row["id"], row["password"])).fetchone():
                 raise ApiError(401, "Войдите с новым паролем.")
-            return student_session(db, row["id"])
+            return student_session(db, row["id"], previous)
+
+    def cabinet(self, request, teacher):
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            if teacher:
+                self.app.teacher(db, request)
+                student = None
+            else:
+                student = dict(self.student(db, request))
+            data = cabinet_data(db, request.get("QUERY_STRING", ""), student)
+            if student is not None:
+                data["student"] = student
+                data["channels"] = {
+                    "sms": self.send_sms is not None, "telegram": self.messengers.telegram is not None,
+                    "whatsapp": self.messengers.whatsapp is not None,
+                }
+            return self.app.json(data)
 
     def portal(self, request):
         with self.store.connect() as db:

@@ -1,4 +1,4 @@
-const CACHE = "desk-shell-v8";
+const CACHE = "desk-shell-v12";
 const ASSETS = ["/", "/style.css", "/app.js", "/canvas.js", "/storage.js", "/school.js", "/socket.js"];
 
 self.addEventListener("install", (event) => {
@@ -29,7 +29,7 @@ async function networkFirst(request, cacheKey) {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== self.location.origin) return;
-  if (event.request.mode === "navigate" && (["/", "/students", "/student", "/student/register"].includes(url.pathname) || /^\/(?:board|join|student\/board)\/[a-f0-9-]{36}$/.test(url.pathname))) {
+  if (event.request.mode === "navigate" && (["/", "/teacher", "/students", "/student", "/student/register"].includes(url.pathname) || /^\/(?:board|join|student\/board)\/[a-f0-9-]{36}$/.test(url.pathname))) {
     event.respondWith(networkFirst(event.request, "/"));
   } else if (ASSETS.includes(url.pathname) && url.pathname !== "/") {
     event.respondWith(networkFirst(event.request, url.pathname));

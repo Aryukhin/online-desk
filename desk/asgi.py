@@ -122,10 +122,10 @@ class LiveBoard:
                 credentials = {**credentials, "HTTP_X_DESK_CLIENT": client}
             try:
                 result = await asyncio.to_thread(
-                    self.web.apply_change, credentials, self.board, kind, payload, self.connection,
+                    self.web.apply_change, credentials, self.board, kind, payload, self.connection, self.actor,
                 )
             except ApiError as error:
-                if error.status in (401, 403, 404) or reply is None:
+                if error.status in (401, 403, 404, 408) or reply is None:
                     raise
                 await self.send_json({
                     "type": "ack", "reply": reply, "status": error.status, "message": str(error),

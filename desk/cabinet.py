@@ -1,0 +1,110 @@
+import time
+from urllib.parse import parse_qs
+
+from .protocol import is_uuid, require, text_field
+
+PAGE_SIZE = 24
+
+BOARDS = """
+    SELECT b.id,b.title,b.updated,a.student,s.name AS student_name,
+           COALESCE(l.id,b.id) AS lesson, lb.title AS lesson_title,l.day
+    FROM boards b LEFT JOIN board_students a ON a.board=b.id
+    LEFT JOIN students s ON s.id=a.student
+    LEFT JOIN lessons l ON l.id=(
+        SELECT id FROM lessons WHERE board=b.id AND id!=board ORDER BY created DESC,id LIMIT 1
+    )
+    LEFT JOIN boards lb ON lb.id=l.id
+    WHERE NOT EXISTS (SELECT 1 FROM lessons child WHERE child.id=b.id AND child.board!=b.id)
+"""
+LESSONS = """
+    SELECT l.id,b.title,b.updated,l.day,a.student,s.name AS student_name,root.title AS board_title
+    FROM lessons l JOIN boards b ON b.id=l.id JOIN boards root ON root.id=l.board
+    LEFT JOIN board_students a ON a.board=l.board LEFT JOIN students s ON s.id=a.student
+    WHERE l.id!=l.board
+"""
+HOMEWORK = """
+    SELECT h.id,h.board,h.student,h.text,h.due,h.completed,h.lesson,l.day,s.name AS student_name,
+           COALESCE(lb.title,b.title) AS title
+    FROM homework h JOIN board_students a ON a.board=h.board AND a.student=h.student
+    JOIN boards b ON b.id=h.board JOIN students s ON s.id=h.student
+    LEFT JOIN lessons l ON l.id=h.lesson LEFT JOIN boards lb ON lb.id=l.id
+"""
+STUDENTS = """
+    SELECT s.id,s.name,s.username,s.password IS NOT NULL AS active,r.id AS password_reset,
+           COALESCE(p.subject,'') AS subject,
+           (SELECT b.id FROM boards b JOIN board_students a ON a.board=b.id
+            WHERE a.student=s.id ORDER BY b.updated DESC,b.id LIMIT 1) AS recent_board
+    FROM students s LEFT JOIN student_profiles p ON p.student=s.id
+    LEFT JOIN password_reset_requests r ON r.student=s.id
+"""
+
+
+def cabinet_data(db, query, student):
+    values = parse_qs(query)
+    get = lambda key, default="": values.get(key, [default])[0]
+    section = get("section", "today")
+    teacher = student is None
+    allowed = {"today", "boards", "lessons", "homework", "profile"}
+    if teacher:
+        allowed.add("students")
+    require(section in allowed)
+    page = get("page", "1")
+    require(page.isascii() and page.isdigit() and 1 <= len(page) <= 5 and int(page) > 0)
+    q, person, subject, status = (get(key) for key in ("q", "person", "subject", "status"))
+    require(all(text_field(value, 160, allow_empty=True) for value in (q, person, subject, status)))
+    require(status in ("", "open", "overdue", "done"))
+    db.create_function("search_key", 1, lambda value: (value or "").casefold())
+    student_id = student["id"] if student else ""
+    scope = student_id or person
+    now = int(time.time())
+
+    def select(source, conditions, order, limit=PAGE_SIZE + 1, offset=0):
+        parts, params = [], []
+        for clause, value in conditions:
+            parts.append(clause)
+            params.append(value)
+        where = " WHERE " + " AND ".join(parts) if parts else ""
+        return [dict(row) for row in db.execute(
+            f"SELECT * FROM ({source}){where} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        )]
+
+    owned = []
+    if scope:
+        if student or is_uuid(scope):
+            owned = [("student=?", scope)]
+        else:
+            owned = [("instr(search_key(student_name),?)>0", scope.strip().casefold())]
+    if section == "today":
+        return {
+            "recent": next(iter(select(BOARDS, owned, "updated DESC,id", 1)), None),
+            "homework": select(HOMEWORK, owned + [("completed=?", 0), ("due>=?", now)], "due,id", 3),
+            "overdue": select(HOMEWORK, owned + [("completed=?", 0), ("due<?", now)], "due DESC,id", 3),
+            "resets": select(STUDENTS, [("(password_reset IS NOT NULL)=?", 1)], "name,id", 5) if teacher else [],
+        }
+    if section == "profile":
+        return {}
+    sources = {
+        "boards": (BOARDS, "updated DESC,id", "title||' '||COALESCE(student_name,'')"),
+        "lessons": (LESSONS, "day DESC,updated DESC,id", "title||' '||day||' '||board_title"),
+        "homework": (HOMEWORK, "completed,due,id", "title||' '||text||' '||student_name"),
+        "students": (STUDENTS, "search_key(name),id", "name||' '||username"),
+    }
+    source, order, search = sources[section]
+    conditions = [] if section == "students" else owned
+    if q.strip():
+        conditions.append((f"instr(search_key({search}),?)>0", q.strip().casefold()))
+    if section == "students" and subject.strip():
+        conditions.append(("instr(search_key(subject),?)>0", subject.strip().casefold()))
+    if section == "homework":
+        for key, comparison in (("from", "due>=?"), ("before", "due<?")):
+            bound = get(key)
+            if bound:
+                require(len(bound) <= 13 and bound.removeprefix("-").isascii() and bound.removeprefix("-").isdigit())
+                conditions.append((comparison, int(bound)))
+    if section == "homework" and status:
+        conditions.append(("completed=?", int(status == "done")))
+        if status == "overdue":
+            conditions.append(("due<?", now))
+    items = select(source, conditions, order, offset=(int(page) - 1) * PAGE_SIZE)
+    return {"items": items[:PAGE_SIZE], "more": len(items) > PAGE_SIZE}

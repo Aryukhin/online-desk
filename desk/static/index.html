@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#17253d">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23224ed0'/%3E%3Cpath d='M14 38c8-18 16 14 24-4s12-10 12-10' stroke='%23fff' stroke-width='6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
   <title>Доска для уроков</title>
@@ -12,22 +12,56 @@
 <body>
   <main id="dashboard" class="dashboard" hidden>
     <aside class="sidebar">
-      <a class="brand" href="/"><span class="monogram" aria-hidden="true">∿</span> Онлайн-доска</a>
+      <a class="brand" href="/teacher"><span class="monogram" aria-hidden="true">∿</span> Онлайн-доска</a>
       <nav class="school-nav" aria-label="Кабинет преподавателя">
-        <a id="nav-boards" href="/">Мои доски</a>
-        <a id="nav-students" href="/students">Ученики</a>
+        <a data-section="today" href="/teacher">Сегодня</a>
+        <a data-section="students" href="/students">Ученики</a>
+        <a data-section="boards" href="/teacher?section=boards">Мои доски</a>
+        <a data-section="homework" href="/teacher?section=homework">Домашние задания</a>
+        <a data-section="profile" href="/teacher?section=profile">Настройки</a>
       </nav>
       <button id="logout" class="sidebar-exit" type="button">Выйти</button>
     </aside>
+    <p id="teacher-error" class="error cabinet-error" role="alert" hidden></p>
+    <section id="teacher-today" class="library" hidden>
+      <header class="library-header">
+        <h1>Сегодня</h1>
+        <a class="cabinet-link" href="/students">Выбрать ученика</a>
+      </header>
+      <div id="teacher-recent" class="cabinet-feature"></div>
+      <div class="cabinet-columns">
+        <section class="school-panel">
+          <header class="cabinet-section-heading"><h2>Ближайшее ДЗ</h2><a href="/teacher?section=homework">Все задания</a></header>
+          <div id="teacher-upcoming" class="school-list"></div>
+        </section>
+        <section class="school-panel">
+          <h2>Запросы на сброс пароля</h2>
+          <p id="reset-error" class="error" role="alert" hidden></p>
+          <div id="teacher-resets" class="school-list"></div>
+        </section>
+      </div>
+    </section>
+    <section id="teacher-homework" class="library" hidden>
+      <header class="library-header"><h1 id="teacher-list-title">Домашние задания</h1></header>
+      <div id="teacher-homework-filters"></div>
+      <div id="teacher-homework-list" class="school-list"></div>
+    </section>
+    <section id="teacher-profile" class="library" hidden>
+      <header class="library-header"><h1>Настройки</h1></header>
+      <section class="school-panel">
+        <h2>Аккаунт преподавателя</h2>
+        <p>Пароль можно сменить на сервере командой <code>python -m desk password</code>.</p>
+      </section>
+    </section>
     <section id="board-library" class="library" aria-labelledby="library-title">
       <div class="library-header">
         <h1 id="library-title">Мои доски</h1>
-        <button id="new-board" class="primary" type="button"><span aria-hidden="true">＋</span> Новая доска</button>
+        <button id="new-board" class="primary" type="button">Новая доска</button>
       </div>
       <p id="library-error" class="error" role="alert" hidden></p>
+      <div id="board-filters"></div>
       <div id="board-list" class="board-list"></div>
       <div id="empty" class="empty" hidden>
-        <span class="empty-board" aria-hidden="true">∿</span>
         <h2>Пока нет досок</h2>
         <p>Создайте доску и отправьте ссылку ученику.</p>
         <button id="empty-create" class="primary" type="button">Создать доску</button>
@@ -40,6 +74,7 @@
       </div>
       <p id="roster-error" role="alert" class="error" hidden></p>
       <p id="roster-empty" hidden>Добавьте ученика, чтобы выдать ему доступ к доскам.</p>
+      <div id="roster-filters"></div>
       <div id="roster-list" class="school-list"></div>
     </section>
   </main>
@@ -47,17 +82,25 @@
   <main id="student-portal" class="dashboard" hidden>
     <aside class="sidebar">
       <a class="brand" href="/student"><span class="monogram" aria-hidden="true">∿</span> Онлайн-доска</a>
+      <nav class="school-nav" aria-label="Кабинет ученика">
+        <a data-section="today" href="/student">Главная</a>
+        <a data-section="lessons" href="/student?section=lessons">Занятия</a>
+        <a data-section="homework" href="/student?section=homework">Домашние задания</a>
+        <a data-section="profile" href="/student?section=profile">Профиль</a>
+      </nav>
       <button id="student-logout" class="sidebar-exit" type="button">Выйти</button>
     </aside>
     <section class="library portal">
       <header class="library-header"><h1 id="portal-name">Кабинет ученика</h1></header>
-      <div class="portal-grid">
-        <section class="school-panel" aria-labelledby="portal-homework-title">
+      <p id="student-cabinet-error" class="error" role="alert" hidden></p>
+      <div id="student-recent" class="cabinet-feature" hidden></div>
+      <section id="student-homework" class="school-panel" aria-labelledby="portal-homework-title" hidden>
           <h2 id="portal-homework-title">Домашние задания</h2>
+          <div id="student-homework-filters"></div>
           <div id="portal-homework" class="school-list"></div>
         </section>
-        <section class="school-panel" aria-labelledby="portal-phone-title">
-          <h2 id="portal-phone-title">Напоминания о домашнем задании</h2>
+      <section id="student-profile" class="school-panel" aria-labelledby="portal-phone-title" hidden>
+          <h2 id="portal-phone-title">Профиль и напоминания</h2>
           <p>Логин для входа <strong id="portal-username"></strong></p>
           <label for="reminder-channel">Канал напоминаний</label>
           <select id="reminder-channel">
@@ -82,9 +125,14 @@
           <button id="phone-remove" type="button" class="quiet" hidden>Отключить SMS</button>
           <p id="portal-error" role="alert" class="error" hidden></p>
         </section>
-      </div>
-      <section class="school-panel" aria-labelledby="portal-boards-title">
-        <h2 id="portal-boards-title">Мои уроки</h2>
+      <section id="student-lessons" class="school-panel" aria-labelledby="portal-boards-title" hidden>
+        <div id="student-lessons-history" class="school-list">
+          <h2>История занятий</h2>
+          <div id="student-lessons-filters"></div>
+          <div id="student-lesson-list" class="school-list"></div>
+        </div>
+        <h2 id="portal-boards-title">Доски</h2>
+        <div id="student-board-filters"></div>
         <div id="portal-boards" class="school-list"></div>
       </section>
     </section>
@@ -104,15 +152,36 @@
         <label for="student-login-name">Логин ученика</label>
         <input id="student-login-name" autocomplete="username" required maxlength="40">
         <label for="student-login-password">Пароль ученика</label>
-        <input id="student-login-password" type="password" autocomplete="current-password" maxlength="256" required>
+        <div class="password-field">
+          <input id="student-login-password" type="password" autocomplete="current-password" maxlength="256" required>
+          <button type="button" class="password-toggle" aria-controls="student-login-password" aria-label="Показать пароль" title="Показать пароль">
+            <span class="eye-symbol" aria-hidden="true"></span>
+          </button>
+        </div>
         <button class="primary" type="submit">Войти</button>
+        <button id="forgot-password" class="quiet" type="button">Забыли пароль?</button>
       </form>
-      <form id="student-register" hidden>
+      <form id="student-recovery" hidden>
+        <label for="student-recovery-name">Логин ученика</label>
+        <input id="student-recovery-name" autocomplete="username" maxlength="40" required>
+        <button class="primary" type="submit">Запросить сброс</button>
+      </form>
+      <form id="student-register" novalidate hidden>
         <label for="student-new-password">Новый пароль</label>
-        <input id="student-new-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+        <div class="password-field">
+          <input id="student-new-password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+          <button type="button" class="password-toggle" aria-controls="student-new-password" aria-label="Показать пароль" title="Показать пароль">
+            <span class="eye-symbol" aria-hidden="true"></span>
+          </button>
+        </div>
         <label for="student-confirm-password">Повторите пароль</label>
-        <input id="student-confirm-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
-        <button class="primary" type="submit">Активировать аккаунт</button>
+        <div class="password-field">
+          <input id="student-confirm-password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+          <button type="button" class="password-toggle" aria-controls="student-confirm-password" aria-label="Показать пароль" title="Показать пароль">
+            <span class="eye-symbol" aria-hidden="true"></span>
+          </button>
+        </div>
+        <button class="primary" type="submit">Сохранить пароль</button>
       </form>
       <a id="login-switch" class="account-switch" href="/student" hidden>Вход для ученика</a>
       <button id="retry" type="button" hidden>Повторить</button>
@@ -122,14 +191,16 @@
 
   <main id="workspace" class="workspace" hidden>
     <header class="board-header">
-      <a id="back" class="board-back" href="/">Мои доски</a>
+      <a id="back" class="board-back" href="/teacher">Мои доски</a>
       <span id="guest-mark" class="monogram" aria-hidden="true" hidden>∿</span>
       <div class="board-heading">
         <h1 id="board-title">Доска</h1>
         <button id="rename" class="small quiet" type="button" title="Переименовать" aria-label="Переименовать доску">✎</button>
       </div>
-      <div id="status" class="status" role="status" data-state="working">Подключение…</div>
-      <span id="participants" class="participants" role="status" hidden></span>
+      <div class="board-connection">
+        <div id="status" class="status" role="status" data-state="working">Подключение…</div>
+        <span class="participant-slot"><span id="participants" class="participants" role="status" hidden></span></span>
+      </div>
       <div class="header-actions">
         <button id="board-lessons" type="button" class="small">Занятия</button>
         <button id="board-notes" type="button" class="small" hidden>Заметки</button>
@@ -142,6 +213,7 @@
     </header>
     <div id="stage" class="stage">
       <canvas id="canvas" aria-label="Рабочая область доски"></canvas>
+      <canvas id="canvas-overlay" aria-hidden="true"></canvas>
 
       <div id="tool-tray" class="tool-tray" data-side="left">
         <div class="tray-bar">
@@ -364,8 +436,17 @@
     </div>
   </dialog>
   <dialog id="profile-dialog" aria-labelledby="profile-title">
+    <h2 id="profile-title">Карточка ученика</h2>
+    <div class="profile-tabs" role="group" aria-label="Разделы карточки">
+      <button type="button" data-profile-tab="overview">Обзор</button>
+      <button type="button" data-profile-tab="lessons">Занятия</button>
+      <button type="button" data-profile-tab="homework">Домашние задания</button>
+      <button type="button" data-profile-tab="notes">Личные заметки</button>
+    </div>
+    <section id="profile-details" class="school-panel" hidden></section>
+    <div id="profile-start"></div>
     <form id="profile-form" class="school-form">
-      <h2 id="profile-title">Карточка ученика</h2>
+      <div id="profile-overview-fields" class="school-form">
       <label for="profile-name">Имя</label>
       <input id="profile-name" required maxlength="100">
       <label for="profile-subject">Предмет</label>
@@ -374,14 +455,18 @@
       <input id="profile-level" maxlength="120">
       <label for="profile-goals">Цели</label>
       <textarea id="profile-goals" maxlength="2000" rows="2"></textarea>
-      <label for="profile-notes">Личные заметки</label>
-      <textarea id="profile-notes" maxlength="4000" rows="3"></textarea>
+      </div>
+      <div id="profile-notes-fields" class="school-form" hidden>
+        <label for="profile-notes">Личные заметки</label>
+        <textarea id="profile-notes" maxlength="4000" rows="3"></textarea>
+      </div>
       <p class="error" id="profile-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button type="button" data-close="profile-dialog">Закрыть</button>
         <button type="submit" class="primary">Сохранить</button>
       </div>
     </form>
+    <button id="profile-details-close" type="button" data-close="profile-dialog" hidden>Закрыть</button>
   </dialog>
   <dialog id="lessons-dialog" aria-labelledby="lessons-title">
     <div class="school-form">

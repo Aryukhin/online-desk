@@ -2,6 +2,7 @@ import { uid } from "./canvas.js";
 
 const HEARTBEAT = 4000;
 const TIMEOUT = 12000;
+const HEARTBEAT_TIMEOUT = 32000;
 const MAX_FRAME = 1_600_000;
 const BUFFER_LIMIT = 256 * 1024;
 
@@ -54,9 +55,14 @@ export class BoardSocket {
     this.ready = false;
     const previews = new Map();
     let messages = Promise.resolve();
-    let lastMessage = Date.now();
+    let lastMessage = performance.now();
+    let lastTick = lastMessage;
     this.timer = setInterval(() => {
-      if (Date.now() - lastMessage >= TIMEOUT) this.drop(socket);
+      const now = performance.now();
+      // A suspended tab gets a chance to probe the socket when its timers resume.
+      if (now - lastTick >= HEARTBEAT_TIMEOUT) lastMessage = now;
+      lastTick = now;
+      if (now - lastMessage >= HEARTBEAT_TIMEOUT) this.drop(socket);
       else if (socket.readyState === WebSocket.OPEN) socket.send('{"type":"ping"}');
     }, HEARTBEAT);
     socket.onopen = () => {
@@ -64,7 +70,7 @@ export class BoardSocket {
     };
     socket.onmessage = (event) => {
       if (this.ws !== socket) return;
-      lastMessage = Date.now();
+      lastMessage = performance.now();
       messages = messages.then(() => {
         if (this.ws !== socket) return;
         return this.receive(JSON.parse(event.data), socket, previews);
