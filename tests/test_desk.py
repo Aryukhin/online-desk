@@ -80,6 +80,15 @@ def stroke(color="#275fe5"):
 
 
 class DeskTests(unittest.TestCase):
+    def test_teacher_password_minimum(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "desk.sqlite3", PASSWORD)
+            with store.connect() as db:
+                with self.assertRaises(ValueError):
+                    store.set_password(db, "abcdefg")
+                store.set_password(db, "abcdefgh")
+                self.assertTrue(store.login(db, "abcdefgh"))
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

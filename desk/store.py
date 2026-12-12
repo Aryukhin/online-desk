@@ -11,6 +11,7 @@ from pathlib import Path
 from .assets import migrate_images
 from .schema import DATABASE_VERSION, MIGRATIONS, SCHOOL_SCHEMA
 
+PASSWORD_MIN_LENGTH = 8
 SESSION_AGE = 30 * 86400
 
 
@@ -116,8 +117,8 @@ class Store:
             db.close()
 
     def set_password(self, db, password):
-        if not 12 <= len(password) <= 256:
-            raise ValueError("Пароль должен содержать от 12 до 256 символов.")
+        if not PASSWORD_MIN_LENGTH <= len(password) <= 256:
+            raise ValueError(f"Пароль должен содержать от {PASSWORD_MIN_LENGTH} до 256 символов.")
         db.execute("INSERT OR REPLACE INTO settings VALUES ('password', ?)", (password_record(password),))
         db.execute("DELETE FROM sessions")
 
