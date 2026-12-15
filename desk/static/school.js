@@ -1,3 +1,5 @@
+import { setupHomeworkFiles } from "./homework-files.js";
+import { renderPlan } from "./plan.js";
 import { uid } from "./canvas.js";
 
 const el = (id) => document.getElementById(id);
@@ -37,15 +39,16 @@ function dateNode(ms) {
 function submit(form, errorId, action) {
   el(form).onsubmit = async (event) => {
     event.preventDefault();
-    const control = event.submitter || event.currentTarget.querySelector('button[type="submit"]');
-    control.disabled = true;
+    const controls = [...event.currentTarget.querySelectorAll('button[type="submit"]:not(:disabled)')];
+    if (!controls.length) return;
+    controls.forEach(control => { control.disabled = true; });
     feedback(errorId, "");
     try {
-      await action();
+      await action(event.submitter);
     } catch (error) {
       feedback(errorId, message(error));
     } finally {
-      control.disabled = false;
+      controls.forEach(control => { control.disabled = false; });
     }
   };
 }
@@ -77,6 +80,8 @@ function homeworkRow(task, options = {}) {
   content.append(node("p", task.text), dateNode(task.due * 1000));
   const expired = task.due * 1000 <= Date.now();
   if (task.completed) content.append(node("small", "Завершено"));
+  else if (task.submission_status === "submitted") content.append(node("small", "На проверке"));
+  else if (task.submission_status === "returned") content.append(node("small", "На доработке"));
   if (options.edit) {
     content.append(node("small", task.reminder === "pending" && expired ? "Срок прошёл"
       : reminderText[task.reminder]));
@@ -84,11 +89,14 @@ function homeworkRow(task, options = {}) {
     content.append(node("small", "Срок прошёл"));
   }
   item.append(content);
-  if (options.edit) {
+  if (options.edit || options.files) {
     const controls = node("div", null, "school-task-actions");
-    controls.append(
+    if (options.files) controls.append(button("Открыть задание", () => options.files(task)));
+    if (options.edit) controls.append(
       button("Изменить", () => options.edit(task)),
-      button(task.completed ? "Возобновить" : "Завершить", () => options.change(task, task.completed ? "reopen" : "complete")),
+      ...(task.submission_status === "submitted" ? [] : [
+        button(task.completed ? "Возобновить" : "Завершить", () => options.change(task, task.completed ? "reopen" : "complete")),
+      ]),
       button("Удалить", () => options.change(task, "delete")),
     );
     item.append(controls);
@@ -124,8 +132,8 @@ function lessonRow(record, teacher) {
   return row;
 }
 
-function upcomingRows(data, teacher) {
-  const options = { link: true, teacher };
+function upcomingRows(data, teacher, files) {
+  const options = { link: true, teacher, files };
   const items = data.homework.map(task => homeworkRow(task, options));
   if (data.overdue.length) {
     items.push(node("h3", "Просроченные"), ...data.overdue.map(task => homeworkRow(task, options)));
@@ -149,6 +157,9 @@ function recentPanel(target, recent, teacher) {
 }
 
 export function setupSchool({ api, getClientId, entrance, teacherSession, createBoard }) {
+  const openFiles = setupHomeworkFiles(api);
+  const teacherFiles = task => openFiles(task, false, () => teacherPortal(filters.get("section") || "today"));
+  const studentFiles = task => openFiles(task, true, portal);
   let notes;
   let assignment;
   let homework;
@@ -296,7 +307,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       const control = node(type === "select" ? "select" : "input");
       control.name = name;
       if (type === "select") {
-        for (const [value, title] of [["", "Все"], ["open", "Актуальные"], ["overdue", "Просроченные"], ["done", "Завершённые"]]) {
+        for (const [value, title] of [["", "Все"], ["open", "Актуальные"], ["overdue", "Просроченные"], ["review", "На проверке"], ["done", "Завершённые"]]) {
           const option = node("option", title);
           option.value = value;
           control.append(option);
@@ -330,7 +341,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       showTeacher(section);
       if (section === "today") {
         recentPanel("teacher-recent", data.recent, true);
-        rows("teacher-upcoming", upcomingRows(data, true), "Нет актуальных заданий.");
+        rows("teacher-upcoming", upcomingRows(data, true, teacherFiles), "Нет актуальных заданий.");
         rows("teacher-resets", data.resets.map(student => {
           const record = node("article", null, "school-entry");
           record.append(node("strong", student.name), resetControls(student, "reset-error"));
@@ -343,7 +354,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       } else if (section === "homework") {
         el("teacher-list-title").textContent = "Домашние задания";
         listFilters("teacher-homework-filters", section, [["q", "Тема или текст"], ["person", "Ученик"], ["due", "Срок", "date"], ["status", "Статус", "select"]], data.more);
-        rows("teacher-homework-list", data.items.map(task => homeworkRow(task, { link: true, teacher: true })), "Заданий по этим условиям нет.");
+        rows("teacher-homework-list", data.items.map(task => homeworkRow(task, { link: true, teacher: true, files: teacherFiles })), "Заданий по этим условиям нет.");
       }
     } catch (error) {
       showTeacherError(error);
@@ -353,7 +364,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   async function portal() {
     try {
       const requested = filters.get("section");
-      const section = ["lessons", "boards", "homework", "profile"].includes(requested) ? requested : "today";
+      const section = ["lessons", "boards", "homework", "profile", "plan"].includes(requested) ? requested : "today";
       const data = await cabinet(false, section, filterValues());
       const { student, channels } = data;
       localStorage.setItem("desk-student", student.id);
@@ -363,6 +374,8 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       el("portal-name").textContent = student.name;
       el("portal-username").textContent = student.username;
       feedback("student-cabinet-error", "");
+      show("student-plan", section === "plan");
+      if (section === "plan") renderPlan(el("student-plan"), data.plan);
       show("student-recent", section === "today");
       show("student-homework", section === "today" || section === "homework");
       show("student-profile", section === "profile");
@@ -372,8 +385,8 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       if (section === "today") recentPanel("student-recent", data.recent, false);
       if (section === "today" || section === "homework") {
         if (section === "homework") listFilters("student-homework-filters", section, [["q", "Тема или текст"], ["status", "Статус", "select"]], data.more);
-        rows("portal-homework", section === "today" ? upcomingRows(data, false)
-          : data.items.map(task => homeworkRow(task, { link: true })), "Заданий пока нет.");
+        rows("portal-homework", section === "today" ? upcomingRows(data, false, studentFiles)
+          : data.items.map(task => homeworkRow(task, { link: true, files: studentFiles })), "Заданий пока нет.");
       }
       if (section === "lessons" || section === "boards") {
         if (section === "lessons") {
@@ -602,6 +615,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       };
       el("assignment-student").replaceChildren(option("Без назначения", ""), ...students.map((record) =>
         option(record.name + " (" + record.username + ")", record.id)));
+      if (student?.archived) el("assignment-student").append(option(student.name + " · Архив", student.id));
       el("assignment-student").value = student?.id || "";
       show("assignment-profile", Boolean(student));
       el("assignment-profile").onclick = () => {
@@ -635,8 +649,10 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     show("homework-new", Boolean(student));
     show("homework-assignee", !homework.readOnly);
     el("homework-assignee").textContent = student ? student.name : "Сначала назначьте ученика на доску.";
-    rows("homework-list", tasks.map((task) => homeworkRow(task,
-      student ? { edit: editHomework, change: changeHomework } : {})), "Заданий на этой доске пока нет.");
+    rows("homework-list", tasks.map(task => homeworkRow(task, {
+      ...(student ? { edit: editHomework, change: changeHomework } : {}),
+      files: item => openFiles(item, homework.readOnly, loadHomework),
+    })), "Заданий на этой доске пока нет.");
   }
 
   async function changeHomework(task, action) {
@@ -662,13 +678,15 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   }
 
   el("homework-new").onclick = () => editHomework();
-  submit("homework-form", "homework-error", async () => {
+  submit("homework-form", "homework-error", async (control) => {
     const due = Math.floor(new Date(el("homework-due").value).getTime() / 1000);
-    await boardApi(homework.id, "homework", {
-      id: homework.task, create: homework.create, student: homework.student, text: el("homework-text").value, due,
+    const text = el("homework-text").value;
+    const { id } = await boardApi(homework.id, "homework", {
+      id: homework.task, create: homework.create, student: homework.student, text, due,
     });
     show("homework-form", false);
     await loadHomework();
+    if (control?.id === "homework-save-files") await openFiles({ id, text }, false, loadHomework);
   });
 
   async function profileTab(tab) {
@@ -683,15 +701,21 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     show("profile-form", editable);
     show("profile-details-close", !editable);
     show("profile-start", tab === "overview");
+    el("profile-dialog").classList.toggle("with-plan", tab === "plan");
+    panel.classList.toggle("study-plan", tab === "plan");
     show("profile-details", !editable);
     if (editable) return;
     panel.replaceChildren(node("p", "Загрузка…"));
     const pressed = () => profile === selected &&
       document.querySelector(`[data-profile-tab="${tab}"]`).getAttribute("aria-pressed") === "true";
     try {
-      const { items, more } = await cabinet(true, tab, { person: selected.id });
+      const { items, more, plan } = await cabinet(true, tab, { person: selected.id });
       if (!pressed()) return;
-      panel.replaceChildren(...items.map(item => tab === "homework" ? homeworkRow(item, { link: true, teacher: true }) : lessonRow(item, true)));
+      if (tab === "plan") {
+        renderPlan(panel, plan, data => api("/api/students/" + selected.id + "/plan", data));
+        return;
+      }
+      panel.replaceChildren(...items.map(item => tab === "homework" ? homeworkRow(item, { link: true, teacher: true, files: task => openFiles(task, false, () => profileTab(tab)) }) : lessonRow(item, true)));
       if (!items.length) panel.append(node("p", tab === "homework" ? "Заданий пока нет." : "Отдельных занятий пока нет."));
       if (more) {
         const href = tab === "homework" ? "/teacher?section=homework" : "/teacher?section=lessons";
@@ -711,17 +735,35 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       const [current, { recent }] = await Promise.all([
         api("/api/students/" + id + "/profile"), cabinet(true, "today", { person: id }),
       ]);
+      const { archived, ...fields } = current;
       profile = { id, saved };
       el("profile-title").textContent = current.name;
-      el("profile-start").replaceChildren(recent
+      el("profile-start").replaceChildren(archived ? node("p", "Аккаунт удалён. Материалы доступны преподавателю.")
+        : recent
         ? cabinetLink("Начать занятие", "/board/" + recent.id, "cabinet-link")
         : button("Начать занятие", () => {
           el("profile-dialog").close();
           createBoard({ id, name: current.name });
         }));
-      if (student) el("profile-start").append(invitationButton(student, "profile-error"));
+      if (!archived) {
+        if (student) el("profile-start").append(invitationButton(student, "profile-error"));
+        const archive = button("Удалить ученика", async () => {
+          if (!window.confirm("Удалить ученика и отключить его вход и ссылки на доски? История занятий сохранится.")) return;
+          archive.disabled = true;
+          try {
+            await api("/api/students/" + id + "/archive", {});
+            el("profile-dialog").close();
+            await saved?.();
+          } catch (error) {
+            feedback("profile-error", message(error));
+          } finally {
+            archive.disabled = false;
+          }
+        });
+        el("profile-start").append(archive);
+      }
       void profileTab("overview");
-      for (const [field, value] of Object.entries(current)) el("profile-" + field).value = value;
+      for (const [field, value] of Object.entries(fields)) el("profile-" + field).value = value;
       feedback("profile-error", "");
       el("profile-dialog").showModal();
     } catch (error) {

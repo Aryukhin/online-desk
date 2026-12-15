@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import tempfile
 from base64 import b64decode
 from pathlib import Path
@@ -217,14 +218,51 @@ def check_navigation_gestures(browser, url):
             await asyncio.sleep(0.65)
         return await original_send(self, message)
 
+    remote_context = browser.new_context(viewport={"width": 1200, "height": 780})
+    remote = remote_context.new_page()
+    received = set()
+
+    def track(socket):
+        def on_frame(payload):
+            frame = json.loads(payload)
+            if frame["type"] == "state":
+                received.update(event["id"] for event in frame["state"].get("events", []))
+        socket.on("framereceived", on_frame)
+
+    remote.on("websocket", track)
+    initial = {entry["id"] for entry in state(page, board)["objects"]}
+    invite = state(page, board)["invite"]
+    remote.goto(url + "/join/" + board + "#" + invite)
+    saved(remote)
     page.get_by_role("button", name="Перо", exact=True).click()
     with patch.object(LiveBoard, "send_json", delayed_ack):
+        draw(remote, (780, 370), (865, 370), release=False)
         for row in (265, 290, 315, 340):
             draw_with_stylus(cdp, page, (350, row), (420, row))
-        expect(page.locator("#status")).to_have_text("Сохранение…")
+        remote.mouse.up()
+        expect(page.locator("#status")).to_have_text(re.compile("^Сохранение… · [1-9]"))
         for row in (265, 290, 315, 340):
             pixel(page, (390, row), "#275fe5")
         saved(page)
+    verify(page, board, lambda data: len(data["objects"]) == 8)
+    confirmed = state(remote, board)["objects"]
+    ink = [entry for entry in confirmed if entry["id"] not in initial and entry["value"]["color"] == "#275fe5"]
+    assert len(ink) == 4
+    assert all(entry["revision"] in received for entry in ink)
+    remote.get_by_role("button", name="Отмена", exact=True).click()
+    verify(page, board, lambda data: len(data["objects"]) == 7)
+    remote_context.close()
+
+    page.get_by_role("button", name="Выбор", exact=True).click()
+    page.wait_for_timeout(750)  # Ignore a palm contact immediately after lifting the stylus.
+    drag_with_touch(cdp, page, (320, 247), (462, 351))
+    expect(page.locator("#copy-selection")).to_be_enabled()
+    page.locator("#copy-selection").tap()
+    page.locator("#paste-selection").tap()
+    page.touchscreen.tap(*canvas_point(page, 570, 430))
+    saved(page)
+    verify(page, board, lambda data: len(data["objects"]) >= 8)
+    page.locator("#undo").tap()
     verify(page, board, lambda data: len(data["objects"]) == 7)
 
     # Add a second finger during an image gesture. Pinch must take over without moving the image.
@@ -344,6 +382,36 @@ def main():
         teacher.get_by_role("button", name="Красный").click()
         draw(teacher, (600, 300), (710, 300))
         saved(teacher)
+
+        teacher.get_by_role("button", name="Выбор", exact=True).click()
+        draw(teacher, (310, 255), (755, 455))
+        expect(teacher.locator("#copy-selection")).to_be_enabled()
+        teacher.keyboard.press("ControlOrMeta+c")
+        expect(teacher.locator("#paste-selection")).to_be_enabled()
+        teacher.keyboard.press("ControlOrMeta+v")
+        expect(teacher.locator("#paste-selection")).to_have_attribute("aria-pressed", "true")
+        teacher.mouse.click(*canvas_point(teacher, 600, 460))
+        saved(teacher)
+        verify(guest, board, lambda result: len(result["objects"]) == 4)
+        values = [item["value"] for item in state(teacher, board)["objects"]]
+        assert values[0]["text"] == values[2]["text"]
+        assert values[1]["color"] == values[3]["color"]
+        teacher.get_by_role("button", name="Отмена", exact=True).click()
+        saved(teacher)
+        verify(guest, board, lambda result: len(result["objects"]) == 2)
+
+        teacher.mouse.click(*canvas_point(teacher, 650, 300))
+        teacher.locator("#copy-selection").click()
+        teacher.locator("#paste-selection").click()
+        teacher.mouse.click(*canvas_point(teacher, 790, 460))
+        saved(teacher)
+        teacher.reload()
+        saved(teacher)
+        assert len(state(teacher, board)["objects"]) == 3
+        teacher.get_by_role("button", name="Отмена", exact=True).click()
+        saved(teacher)
+        verify(guest, board, lambda result: len(result["objects"]) == 2)
+        teacher.get_by_role("button", name="Перо", exact=True).click()
         guest.wait_for_function("""async () => {
             const db = await new Promise((resolve) => {
                 const r = indexedDB.open("online-desk", 2);
@@ -408,7 +476,7 @@ def main():
         draw(teacher, (730, 570), (820, 570))
         saved(teacher)
         guest.reload(wait_until="domcontentloaded")
-        expect(guest.locator("#status")).to_have_text("Нет связи", timeout=10000)
+        expect(guest.locator("#status")).to_have_text("Офлайн · 1", timeout=10000)
         pixel(guest, (500, 560), "#275fe5")
         guest_context.set_offline(False)
         saved(guest)

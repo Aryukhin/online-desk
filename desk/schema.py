@@ -1,4 +1,4 @@
-DATABASE_VERSION = 6
+DATABASE_VERSION = 8
 
 SCHOOL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -99,5 +99,36 @@ MIGRATIONS = {
             id TEXT PRIMARY KEY,
             student TEXT NOT NULL UNIQUE REFERENCES students(id) ON DELETE CASCADE
         );
+    """,
+    7: """
+        CREATE TABLE study_plans (
+            student TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL,
+            topics TEXT NOT NULL
+        );
+    """,
+    8: """
+        ALTER TABLE students ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE homework_attempts (
+            id TEXT PRIMARY KEY,
+            homework TEXT NOT NULL REFERENCES homework(id) ON DELETE CASCADE,
+            submitted INTEGER NOT NULL DEFAULT 0,
+            comment TEXT NOT NULL DEFAULT '',
+            review TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'draft',
+            updated INTEGER NOT NULL
+        );
+        CREATE INDEX homework_attempts_task ON homework_attempts(homework,status);
+        CREATE TABLE homework_files (
+            id TEXT PRIMARY KEY,
+            homework TEXT NOT NULL REFERENCES homework(id) ON DELETE CASCADE,
+            attempt TEXT REFERENCES homework_attempts(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            checksum TEXT NOT NULL,
+            data BLOB NOT NULL
+        );
+        CREATE INDEX homework_files_task ON homework_files(homework);
     """,
 }

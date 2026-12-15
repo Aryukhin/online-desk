@@ -88,7 +88,7 @@ def operation(data):
     op = {"id": data["id"], "kind": kind}
     if kind == "batch":
         raw_ops = data.get("ops")
-        require(isinstance(raw_ops, list) and 1 <= len(raw_ops) <= 200)
+        require(isinstance(raw_ops, list) and 1 <= len(raw_ops) <= 1000)
         ops = []
         for item in raw_ops:
             require(isinstance(item, dict))
@@ -138,7 +138,7 @@ class App:
             ("Referrer-Policy", "no-referrer"),
             ("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
         ])
-        return [body]
+        return [body] if isinstance(body, bytes) else body
 
     @staticmethod
     def json(data, status=200, headers=()):
@@ -625,6 +625,8 @@ class App:
             "/app.js": ("app.js", "text/javascript"),
             "/canvas.js": ("canvas.js", "text/javascript"),
             "/storage.js": ("storage.js", "text/javascript"),
+            "/homework-files.js": ("homework-files.js", "text/javascript"),
+            "/plan.js": ("plan.js", "text/javascript"),
             "/school.js": ("school.js", "text/javascript"),
             "/socket.js": ("socket.js", "text/javascript"),
             "/sw.js": ("sw.js", "text/javascript"),

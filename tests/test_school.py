@@ -9,9 +9,10 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request
 
+from desk.__main__ import backup
 from desk.messaging import Messengers, poll_telegram
 from desk.schema import DATABASE_VERSION
 from desk.sms import REMINDER_LEAD, SmsError, send_reminders
@@ -91,6 +92,120 @@ class SchoolTests(unittest.TestCase):
     def bind(self, number="+79991234567"):
         self.student.call("/api/student/phone/start", {"phone": number})
         return self.messages[-1][1].split()[-1]
+
+    def test_plan_owned_by_student_and_editable_only_by_teacher(self):
+        other, outsider = self.register("boris")
+        write = f"/api/students/{self.alice}/plan"
+        own = "/api/student/cabinet?section=plan"
+        read = "/api/students/cabinet?section=plan&person=" + self.alice
+        empty = {"revision": 0, "topics": []}
+        self.assertEqual(self.teacher.call(read)["plan"], empty)
+        first = dict(id=identity(), title="Дроби", description="Сложение", status="next")
+        second = dict(first, id=identity(), title="Степени")
+        data = {"revision": 0, "topics": [first, second]}
+        saved = self.teacher.call(write, data)
+        self.assertEqual(saved["topics"][0]["status"], "current")
+        self.assertEqual(self.student.call(own + "&person=" + other)["plan"], saved)
+        self.assertEqual(outsider.call(own + "&person=" + self.alice)["plan"], empty)
+        self.assert_http(401, lambda: self.student.call(write, data))
+        self.assert_http(401, lambda: outsider.call(read))
+        self.assert_http(401, lambda: Client(self.base, "x" * 43).call(own))
+        self.assert_http(409, lambda: self.teacher.call(write, data))
+        saved["topics"][0]["status"] = "done"
+        updated = self.teacher.call(write, saved)
+        self.assertEqual([item["status"] for item in updated["topics"]], ["done", "current"])
+        self.assertEqual(updated, self.teacher.call(read)["plan"])
+        self.assertEqual(self.teacher.call(write, dict(updated, topics=[])), dict(empty, revision=3))
+        self.assert_http(409, lambda: self.teacher.call(write, updated))
+
+    def test_plan_rejects_invalid_or_duplicate_topics(self):
+        write = f"/api/students/{self.alice}/plan"
+        item = dict(id=identity(), title="Дроби", description="", status="current")
+        for topics in [[item, item], [item, dict(item, id=identity())], [None], [dict(item, title="   ")],
+                       [dict(item, description="a" * 1501)], [dict(item, status="invalid")],
+                       [dict(item, notes="private")], [item] * 101]:
+            self.assert_http(400, lambda: self.teacher.call(write, dict(revision=0, topics=topics)))
+        self.assertEqual(self.student.call("/api/student/cabinet?section=plan")["plan"]["revision"], 0)
+
+    def test_plan_migration_from_version_six(self):
+        old = self.database.parent / "v6.sqlite3"
+        with closing(sqlite3.connect(self.database)) as before, closing(sqlite3.connect(old)) as db:
+            before.backup(db)
+            db.execute("DROP TABLE homework_files")
+            db.execute("DROP TABLE homework_attempts")
+            db.execute("ALTER TABLE students DROP COLUMN archived")
+            db.execute("DROP TABLE study_plans")
+            db.execute("PRAGMA user_version=6")
+        with Store(old).connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM study_plans").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT student FROM board_students WHERE board=?", (self.board,)).fetchone()[0],
+                             self.alice)
+
+    def test_files_are_private_and_submission_history_survives_retry_and_restore(self):
+        task = self.task(int(time.time()) + 3600)
+        teacher = "/api/students/homework/" + task + "/files"
+        student = "/api/student/homework/" + task + "/files"
+        pdf = b"%PDF-1.5\n%%EOF\n"
+        other, outsider = self.register("boris")
+        file_id, answer_id, attempt = identity(), identity(), identity()
+
+        def upload(client, endpoint, name, content, submission=None):
+            headers = {"X-Desk-File-Name": quote(name)}
+            if submission:
+                headers["X-Desk-Attempt"] = submission
+            response = client.http.open(Request(self.base + endpoint + "?upload", data=content, headers=headers))
+            with response:
+                return json.load(response)
+
+        self.assert_http(415, lambda: upload(self.teacher, teacher + "/" + file_id, "worksheet.pdf", b"not PDF"))
+        self.assertEqual(upload(self.teacher, teacher + "/" + file_id, "Задачи.pdf", pdf)["size"], len(pdf))
+        self.assertEqual(upload(self.teacher, teacher + "/" + file_id, "Задачи.pdf", pdf)["id"], file_id)
+        self.assertEqual(len(self.student.call(student)["files"]), 1)
+        with self.student.http.open(self.base + student + "/" + file_id) as response:
+            self.assertEqual(response.read(), pdf)
+            self.assertIn("attachment;", response.headers["Content-Disposition"])
+        self.assert_http(404, lambda: outsider.http.open(self.base + student + "/" + file_id))
+        self.assert_http(401, lambda: Client(self.base).http.open(self.base + student + "/" + file_id))
+        self.assert_http(401, lambda: self.student.http.open(self.base + teacher + "/" + file_id))
+        upload(self.student, student + "/" + answer_id, "Решение.pdf", pdf, attempt)
+        self.assertEqual(self.teacher.call(teacher)["attempts"], [])
+        self.assert_http(404, lambda: self.teacher.http.open(self.base + teacher + "/" + answer_id))
+        self.student.call(student + "?submit", {"attempt": attempt})
+        self.student.call(student + "?submit", {"attempt": attempt})
+        self.assertEqual(self.teacher.call(teacher)["attempts"][0]["status"], "submitted")
+        self.assertEqual(self.teacher.call("/api/students/cabinet?section=homework&status=review")["items"][0]["id"], task)
+        self.bind()
+        self.student.call("/api/student/phone/confirm", {"code": self.messages[-1][1].split()[-1]})
+        self.assertEqual(send_reminders(Store(self.database), lambda *args: self.messages.append(args)), 0)
+        self.teacher.call(teacher + "?review", {"attempt": attempt, "status": "returned", "comment": "Проверьте знак"})
+        next_attempt = identity()
+        self.student.call(student + "?submit", {"attempt": next_attempt, "comment": "Исправлено"})
+        self.teacher.call(teacher + "?review", {"attempt": next_attempt, "status": "accepted"})
+        status = self.student.call(student)
+        self.assertEqual([a["status"] for a in status["attempts"]], ["returned", "accepted"])
+        self.assertTrue(status["completed"])
+        copied = self.database.parent / "copy.sqlite3"
+        backup(self.database, copied)
+        with Store(copied).connect() as db:
+            self.assertEqual(db.execute("SELECT data FROM homework_files WHERE id=?", (answer_id,)).fetchone()[0], pdf)
+        self.teacher.call(self.path + "/assignment", {"student": other})
+        self.assert_http(404, lambda: self.student.call(student))
+        self.assert_http(404, lambda: outsider.call(student))
+        self.assertEqual(len(self.teacher.call(teacher)["attempts"]), 2)
+
+    def test_archive_revokes_students_and_guest_links_and_keeps_lesson_materials(self):
+        task = self.task(int(time.time()) + 3600)
+        invite = self.teacher.call(self.path + "/sync")["invite"]
+        guest = Client(self.base, invite)
+        self.assertEqual(guest.call(self.path + "/sync")["title"], "Урок 1")
+        self.teacher.call(f"/api/students/{self.alice}/archive", {})
+        self.assertEqual(self.teacher.call("/api/students")["students"], [])
+        self.assertEqual(self.teacher.call("/api/students/cabinet?section=students")["items"], [])
+        self.assert_http(401, lambda: self.student.call("/api/student"))
+        self.assert_http(403, lambda: guest.call(self.path + "/sync"))
+        self.assert_http(404, lambda: self.teacher.call(f"/api/students/{self.alice}/enrollment", {}))
+        self.assertEqual(self.teacher.call(self.path + "/sync")["title"], "Урок 1")
+        self.assertEqual(self.teacher.call(self.path + "/homework")["homework"][0]["id"], task)
 
     def test_account_sees_only_assigned_boards_and_guest_link_still_works(self):
         other, outsider = self.register("boris")

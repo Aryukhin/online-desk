@@ -98,6 +98,19 @@ class SocketTests(unittest.TestCase):
                 state(guest, lambda f: f["state"]["title"] == "Новая тема")
             state(teacher, lambda frame: frame["state"]["participants"] == 1)
 
+    def test_batch_over_two_hundred_objects_can_be_undone_together(self):
+        items = [put(stroke()) for _ in range(201)]
+        with self.open(client=self.teacher) as teacher:
+            state(teacher)
+            send(teacher, "operation", data={"id": identity(), "kind": "batch", "ops": items}, reply=identity())
+            response = receive(teacher, lambda frame: frame["type"] == "ack")["result"]
+            self.assertEqual(len(response["changes"]), len(items))
+            self.assertEqual(response["status"], "applied")
+            send(teacher, "operation", data={"id": identity(), "kind": "undo"}, reply=identity())
+            response = receive(teacher, lambda frame: frame["type"] == "ack")["result"]
+            self.assertEqual(len(response["changes"]), len(items))
+            self.assertTrue(all(change["value"] is None for change in response["changes"]))
+
     def test_ack_replay_with_original_actor_after_reconnection(self):
         op = put(stroke())
         with self.open(client=self.teacher) as teacher:

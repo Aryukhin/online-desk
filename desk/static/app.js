@@ -9,6 +9,8 @@ const feedback = (target, text) => {
   el(target).textContent = text;
   show(target, Boolean(text));
 };
+const MAX_BATCH_OBJECTS = 1000;
+const BOARD_CLIPBOARD_TYPE = "application/x-online-desk-selection";
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const GRIDS = [
   ["dots", "∷ Точки"],
@@ -533,7 +535,7 @@ class Workspace {
         show("login-switch");
       }
     }
-    for (const id of ["editor", "invite", "export-dialog", "notes-dialog", "assignment-dialog", "homework-dialog", "profile-dialog", "lessons-dialog"]) {
+    for (const id of ["editor", "invite", "export-dialog", "notes-dialog", "assignment-dialog", "homework-files-dialog", "homework-dialog", "profile-dialog", "lessons-dialog"]) {
       if (el(id).open) el(id).close();
     }
     return true;
@@ -625,10 +627,12 @@ class Workspace {
       putMany: (items) => this.record("batch", {
         ops: items.map((item) => ({ kind: "put", object: item.id, expected: item.expected, value: item.value })),
       }),
+      place: (point) => this.placeCopy(point),
       eraseMany: (ids) => this.eraseIds(ids),
       text: (point, item) => this.openInlineText(point, item),
       selected: (items) => {
         el("erase").disabled = !items.length;
+        el("copy-selection").disabled = !items.some(({ value }) => value.type !== "image");
         el("edit-selected").disabled = !(items.length === 1 && items[0].value.type === "text");
       },
       zoomed: (scale) => { el("zoom-reset").textContent = Math.round(scale * 100) + "%"; },
@@ -659,12 +663,25 @@ class Workspace {
       el("board-title").textContent = this.title;
       document.title = this.title + " · Онлайн-доска";
     }
-    const [state, label] = !this.connected || !navigator.onLine
-      ? ["offline", "Нет связи"]
-      : this.queue.length ? ["working", "Сохранение…"] : ["saved", "Сохранено"];
+    const count = this.queue.length;
+    const pending = count ? " · " + count : "";
+    const online = this.connected && navigator.onLine;
+    let state = "saved";
+    let label = "Сохранено";
+    if (this.saveError || (!online && count && this.localUnavailable)) {
+      state = "error";
+      label = "Ошибка сохранения";
+    } else if (!online) {
+      state = "offline";
+      label = (count && !this.localWrites ? "Офлайн" : "Нет связи") + pending;
+    } else if (count) {
+      state = "working";
+      label = "Сохранение…" + pending;
+    }
+
     const status = el("status");
-    const detail = state === "offline" && this.localUnavailable
-      ? "Нет связи · локальное сохранение недоступно" : label;
+    const detail = this.saveError || (state === "offline" && this.localUnavailable
+      ? "Нет связи · локальное сохранение недоступно" : label);
     if (status.title !== detail) status.title = detail;
     if (status.getAttribute("aria-label") !== detail) status.setAttribute("aria-label", detail);
     if (status.textContent !== label) {
@@ -675,7 +692,7 @@ class Workspace {
 
   renderObjects() {
     const objects = new Map(this.base);
-    let nextPosition = Number.MAX_SAFE_INTEGER - this.queue.length * 200;
+    let nextPosition = Number.MAX_SAFE_INTEGER - this.queue.length * MAX_BATCH_OBJECTS;
 
     // Simulate queued operations (including offline undo/redo) for instant visual feedback
     const undoStack = this.committedUndo.map((entry) => ({ ...entry }));
@@ -757,7 +774,12 @@ class Workspace {
   }
 
   record(kind, fields = {}) {
-    if (this.stopped) return;
+    if (this.stopped) return false;
+    if (kind === "batch" && fields.ops.length > MAX_BATCH_OBJECTS) {
+      notice("За один раз можно изменить до " + MAX_BATCH_OBJECTS + " объектов. Уменьшите выделение.");
+      return false;
+    }
+    this.saveError = null;
     const item = { board: this.id + ":" + this.scope, actor: this.client, op: { id: uid(), kind, ...fields } };
     this.queue.push(item);
     this.localWrites++;
@@ -782,6 +804,7 @@ class Workspace {
         void this.flush();
       }
     });
+    return true;
   }
 
   async flush() {
@@ -802,7 +825,8 @@ class Workspace {
         } catch (error) {
           if (this.deny(error)) return;
           if (error.status && error.status < 500) {
-            notice(error.message);
+            this.saveError = error.message;
+            notice(this.saveError);
             result = {};
           } else {
             if (this.socket.ws) this.socket.drop(this.socket.ws);
@@ -831,13 +855,24 @@ class Workspace {
           }
         }
         if (changedList.length && result.seq > (this.cursor || 0)) this.apply(result);
-        if (result.status === "conflict") notice("Действие не применилось: объект уже изменился.");
+        if (result.status === "conflict") {
+          this.saveError = "Действие не применилось: объект уже изменился.";
+          notice(this.saveError);
+        }
         if (result.skipped) notice("Изменённый собеседником объект пропущен, отменено предыдущее действие.");
         if (result.status === "empty") notice(op.kind === "redo" ? "Нечего повторять." : "Нет действий для отмены.");
         if (index !== null) this.confirmed.push(index);
         this.scheduleCache();
         this.queue.shift();
-        this.render();
+        // Acknowledging a stroke already on the canvas does not need to rebuild the scene.
+        const visible = this.canvas.objects.get(op.object);
+        const strokeAcknowledged = result.status === "applied" && op.kind === "put" && op.expected === null
+          && op.value.type === "stroke" && visible?.value === op.value
+          && this.base.get(op.object)?.revision === op.id;
+        if (strokeAcknowledged) {
+          this.canvas.objects.set(op.object, this.base.get(op.object));
+        }
+        this.render(!strokeAcknowledged);
       }
     } finally {
       this.saving = false;
@@ -941,6 +976,45 @@ class Workspace {
         ops: items.map((item) => ({ kind: "delete", object: item.id, expected: item.revision })),
       });
     }
+  }
+
+  copySelection() {
+    const values = [...this.canvas.objects.values()]
+      .filter(item => this.canvas.selection.has(item.id) && item.value.type !== "image")
+      .map(item => item.value);
+    if (!values.length) return false;
+    const origin = values.reduce(([left, top], value) => {
+      const [x, y] = this.canvas.bounds(value);
+      return [Math.min(left, x), Math.min(top, y)];
+    }, [Infinity, Infinity]);
+    this.boardClipboard = { marker: uid(), values, origin };
+    el("paste-selection").disabled = false;
+    notice("Выделение скопировано.");
+    return true;
+  }
+
+  startPaste() {
+    if (!this.boardClipboard) return;
+    this.pasting = true;
+    el("paste-selection").setAttribute("aria-pressed", "true");
+    notice("Нажмите на доску в месте вставки. Esc — отмена.");
+  }
+
+  cancelPaste() {
+    this.pasting = false;
+    el("paste-selection").setAttribute("aria-pressed", "false");
+  }
+
+  placeCopy(point) {
+    if (!this.pasting || this.stopped) return false;
+    this.cancelPaste();
+    const { values, origin } = this.boardClipboard;
+    const ops = values.map(value => ({
+      kind: "put", object: uid(), expected: null,
+      value: this.canvas.translateObject(value, point[0] - origin[0], point[1] - origin[1]),
+    }));
+    if (this.record("batch", { ops })) this.canvas.select(ops.map(op => op.object));
+    return true;
   }
 
   removeSelection() {
@@ -1093,12 +1167,26 @@ class Workspace {
       event.target.value = "";
       if (file) void this.insertImageFile(file);
     };
+    this.onCopy = (event) => {
+      if (this.stopped || document.querySelector("dialog[open]") || this.inlineEdit
+          || event.target.closest("input, textarea, [contenteditable]") || getSelection()?.toString()) return;
+      if (!this.copySelection()) return;
+      event.preventDefault();
+      event.clipboardData?.setData(BOARD_CLIPBOARD_TYPE, this.boardClipboard.marker);
+    };
     this.onPaste = (event) => {
-      if (this.stopped || el("editor").open || el("invite").open || this.inlineEdit) return;
-      const item = [...(event.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"));
-      if (item) {
+      if (this.stopped || document.querySelector("dialog[open]") || this.inlineEdit
+          || event.target.closest("input, textarea, [contenteditable]")) return;
+      const data = event.clipboardData;
+      const image = [...(data?.items || [])].find(item => item.type.startsWith("image/"));
+      if (image) {
         event.preventDefault();
-        void this.insertImageFile(item.getAsFile());
+        this.cancelPaste();
+        void this.insertImageFile(image.getAsFile());
+      } else if (this.boardClipboard && (data?.getData(BOARD_CLIPBOARD_TYPE) === this.boardClipboard.marker
+                 || !data?.types.length)) {
+        event.preventDefault();
+        this.startPaste();
       }
     };
     const stage = el("stage");
@@ -1151,6 +1239,8 @@ class Workspace {
     el("zoom-out").onclick = () => this.canvas.zoom(1 / Math.SQRT2);
     el("zoom-reset").onclick = () => this.canvas.zoom(1 / this.canvas.camera.scale);
     el("fit").onclick = () => this.canvas.fit();
+    el("copy-selection").onclick = () => this.copySelection();
+    el("paste-selection").onclick = () => this.pasting ? this.cancelPaste() : this.startPaste();
     el("erase").onclick = () => this.removeSelection();
     el("edit-selected").onclick = () => {
       if (this.canvas.selection.size !== 1) return;
@@ -1190,6 +1280,7 @@ class Workspace {
         if (shortcuts[event.code]) setTool(shortcuts[event.code]);
         if (event.key === "Delete" || event.key === "Backspace") this.removeSelection();
         if (event.key === "Escape") {
+          this.cancelPaste();
           this.closeInlineText();
           this.canvas.abort();
           this.canvas.select([]);
@@ -1206,6 +1297,7 @@ class Workspace {
     window.addEventListener("keydown", this.keys);
     window.addEventListener("keyup", this.clearSpace);
     window.addEventListener("blur", this.clearSpace);
+    window.addEventListener("copy", this.onCopy);
     window.addEventListener("paste", this.onPaste);
     window.addEventListener("beforeunload", this.beforeUnload);
   }

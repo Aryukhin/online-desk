@@ -6,6 +6,8 @@ import uuid
 from datetime import date
 
 from .cabinet import cabinet_data
+from .homework_files import HomeworkFiles
+from .plan import save_plan
 from .protocol import TOKEN, ApiError, is_uuid, require, text_field
 from .sms import SmsError
 from .store import PASSWORD_MIN_LENGTH, SESSION_AGE, check_password, digest, password_record
@@ -31,6 +33,7 @@ class School:
     def __init__(self, app, send_sms, messengers):
         self.app = app
         self.store = app.store
+        self.files = HomeworkFiles(self)
         self.send_sms = send_sms
         self.messengers = messengers
         self.login_lock = threading.Lock()
@@ -41,7 +44,7 @@ class School:
         row = db.execute(
             """SELECT s.id,s.name,s.username,s.phone,s.reminder_channel,s.whatsapp_phone,
                       s.telegram_chat IS NOT NULL AS telegram_linked FROM student_sessions a JOIN students s ON s.id=a.student
-               WHERE a.token=? AND a.expires>?""",
+               WHERE a.token=? AND a.expires>? AND s.archived=0""",
             (self.app.session_key(request, STUDENT_COOKIE), int(time.time())),
         ).fetchone()
         if row is None:
@@ -49,6 +52,14 @@ class School:
         return row
 
     def route(self, request, method, path):
+        file_route = re.fullmatch(r"/api/(student|students)/homework/([^/]+)/files(?:/([^/]+))?", path)
+        if file_route:
+            role, task, attachment = file_route.groups()
+            if is_uuid(task) and (attachment is None or is_uuid(attachment)):
+                return self.files.route(request, method, role == "students", task, attachment)
+        archive = re.fullmatch(r"/api/students/([^/]+)/archive", path)
+        if archive and is_uuid(archive[1]) and method == "POST":
+            return self.archive(request, archive[1])
         if path in ("/api/students/cabinet", "/api/student/cabinet") and method == "GET":
             return self.cabinet(request, teacher=path.startswith("/api/students/"))
         if path == "/api/students" and method in ("GET", "POST"):
@@ -66,6 +77,11 @@ class School:
             return self.notifications(request)
         if path in ("/api/student/phone/start", "/api/student/phone/confirm", "/api/student/phone/remove") and method == "POST":
             return self.phone(request, path.rsplit("/", 1)[1])
+        plan = re.fullmatch(r"/api/students/([^/]+)/plan", path)
+        if plan and is_uuid(plan[1]) and method == "POST":
+            with self.store.connect() as db:
+                self.app.teacher(db, request)
+                return self.app.json(save_plan(db, plan[1], self.app.body(request)))
         profile = re.fullmatch(r"/api/students/([^/]+)/profile", path)
         if profile and is_uuid(profile[1]) and method in ("GET", "POST"):
             return self.profile(request, profile[1], method)
@@ -80,7 +96,7 @@ class School:
                 self.app.teacher(db, request)
                 rows = db.execute(
                     """SELECT s.id,s.name,s.username,s.password IS NOT NULL AS active,r.id AS password_reset
-                       FROM students s LEFT JOIN password_reset_requests r ON r.student=s.id ORDER BY s.name,s.id"""
+                       FROM students s LEFT JOIN password_reset_requests r ON r.student=s.id WHERE s.archived=0 ORDER BY s.name,s.id"""
                 )
                 return self.app.json({"students": [dict(row) for row in rows]})
         data = self.app.body(request)
@@ -99,16 +115,41 @@ class School:
                 raise ApiError(409, "Этот логин уже занят.")
         return self.app.json({"id": student}, 201)
 
+    def archive(self, request, student):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.app.teacher(db, request)
+            record = db.execute("SELECT archived FROM students WHERE id=?", (student,)).fetchone()
+            if record is None:
+                raise ApiError(404, "Ученик не найден.")
+            if record["archived"]:
+                return self.app.json({})
+
+            roots = [row["board"] for row in db.execute("SELECT board FROM board_students WHERE student=?", (student,))]
+            family = []
+            for root in roots:
+                family.extend(self.store.board_family(db, root))
+                db.execute("UPDATE boards SET invite=? WHERE id=?", (secrets.token_urlsafe(32), root))
+            db.execute("""UPDATE students SET archived=1,password=NULL,enrollment=NULL,enrollment_until=NULL,
+                          phone=NULL,telegram_chat=NULL,whatsapp_phone=NULL,reminder_channel='off' WHERE id=?""",
+                       (student,))
+            for table in ("student_sessions", "password_reset_requests", "telegram_enrollment", "phone_challenges"):
+                db.execute(f"DELETE FROM {table} WHERE student=?", (student,))
+        for board in family:
+            self.app.evict_students(board)
+        return self.app.json({})
+
     def profile(self, request, student, method):
         with self.store.connect() as db:
             self.app.teacher(db, request)
-            row = db.execute("SELECT name FROM students WHERE id=?", (student,)).fetchone()
+            row = db.execute("SELECT name,archived FROM students WHERE id=?", (student,)).fetchone()
             if row is None:
                 raise ApiError(404, "Ученик не найден.")
             fields = {"subject": 120, "level": 120, "goals": 2000, "notes": 4000}
             if method == "GET":
                 saved = db.execute("SELECT subject,level,goals,notes FROM student_profiles WHERE student=?", (student,)).fetchone()
-                return self.app.json({"name": row["name"], **(dict(saved) if saved else dict.fromkeys(fields, ""))})
+                return self.app.json({"name": row["name"], **(dict(saved) if saved else dict.fromkeys(fields, "")),
+                                      **({"archived": True} if row["archived"] else {})})
             data = self.app.body(request)
             require(text_field(data.get("name"), 100), "Укажите имя ученика.")
             require(all(text_field(data.get(key), limit, allow_empty=True) for key, limit in fields.items()))
@@ -123,7 +164,7 @@ class School:
     @staticmethod
     def issue_enrollment(db, student):
         token = secrets.token_urlsafe(32)
-        update = db.execute("UPDATE students SET enrollment=?,enrollment_until=? WHERE id=?",
+        update = db.execute("UPDATE students SET enrollment=?,enrollment_until=? WHERE id=? AND archived=0",
                             (digest(token), int(time.time()) + ENROLLMENT_AGE, student))
         if update.rowcount == 0:
             raise ApiError(404, "Ученик не найден.")
@@ -142,7 +183,7 @@ class School:
         with self.store.connect() as db:
             db.execute(
                 """INSERT INTO password_reset_requests (id,student)
-                   SELECT ?,id FROM students WHERE username=? AND password IS NOT NULL
+                   SELECT ?,id FROM students WHERE username=? AND password IS NOT NULL AND archived=0
                    ON CONFLICT(student) DO NOTHING""",
                 (str(uuid.uuid4()), username),
             )
@@ -179,7 +220,7 @@ class School:
                 f"Пароль должен содержать не менее {PASSWORD_MIN_LENGTH} символов.")
         key = digest(token)
         with self.store.connect() as db:
-            row = db.execute("SELECT id FROM students WHERE enrollment=? AND enrollment_until>?",
+            row = db.execute("SELECT id FROM students WHERE enrollment=? AND enrollment_until>? AND archived=0",
                              (key, int(time.time()))).fetchone()
         if row is None:
             raise ApiError(410, "Ссылка истекла или уже использована. Попросите преподавателя выдать новую.")
@@ -203,7 +244,7 @@ class School:
             self.failures = [(name, when) for name, when in self.failures if now - when < 60]
             if len(self.failures) >= 60 or sum(name == username for name, _ in self.failures) >= 8:
                 raise ApiError(429, "Слишком много попыток. Попробуйте через минуту.")
-            row = db.execute("SELECT id,password FROM students WHERE username=? AND password IS NOT NULL", (username,)).fetchone()
+            row = db.execute("SELECT id,password FROM students WHERE username=? AND password IS NOT NULL AND archived=0", (username,)).fetchone()
             match = check_password(password, row["password"] if row else self.empty_password)
             if not row or not match:
                 self.failures.append((username, now))
@@ -269,7 +310,7 @@ class School:
             if not teacher and not can_read:
                 raise ApiError(403, "Это действие доступно преподавателю.")
             assigned = db.execute(
-                """SELECT s.id,s.name FROM board_students a JOIN students s ON s.id=a.student WHERE a.board=?""",
+                """SELECT s.id,s.name,s.archived FROM board_students a JOIN students s ON s.id=a.student WHERE a.board=?""",
                 (board["root"],),
             ).fetchone()
             if action == "lessons":
@@ -317,14 +358,14 @@ class School:
 
     def assignment(self, db, board, assigned, method, data):
         if method == "GET":
-            students = db.execute("SELECT id,name,username FROM students ORDER BY name,id").fetchall()
+            students = db.execute("SELECT id,name,username FROM students WHERE archived=0 ORDER BY name,id").fetchall()
             return self.app.json({"student": dict(assigned) if assigned else None, "students": [dict(row) for row in students]}), None
         student = data.get("student")
         if student is None and "student" in data:
             db.execute("DELETE FROM board_students WHERE board=?", (board["id"],))
             keep = None
         else:
-            require(is_uuid(student) and db.execute("SELECT 1 FROM students WHERE id=?", (student,)).fetchone(),
+            require(is_uuid(student) and db.execute("SELECT 1 FROM students WHERE id=? AND archived=0", (student,)).fetchone(),
                     "Выберите ученика из списка.")
             db.execute(
                 "INSERT INTO board_students VALUES (?,?) ON CONFLICT(board) DO UPDATE SET student=excluded.student",
@@ -359,14 +400,19 @@ class School:
             tasks = []
             if assigned:
                 rows = db.execute(
-                    f"SELECT id,text,due,reminder,completed FROM homework WHERE {scope} ORDER BY due DESC,id",
+                    f"""SELECT id,text,due,reminder,completed,
+                        (SELECT status FROM homework_attempts t WHERE t.homework=homework.id AND t.status!='draft'
+                         ORDER BY t.submitted DESC,t.rowid DESC LIMIT 1) AS submission_status
+                        FROM homework WHERE {scope} ORDER BY due DESC,id""",
                     params,
                 )
                 tasks = [dict(row) for row in rows]
                 if not teacher:
                     for task in tasks:
                         del task["reminder"]
-            return self.app.json({"homework": tasks, "student": dict(assigned) if teacher and assigned else None})
+            return self.app.json({"homework": tasks,
+                                  "student": ({"id": assigned["id"], "name": assigned["name"]}
+                                              if teacher and assigned and not assigned["archived"] else None)})
         if not assigned:
             raise ApiError(409, "Сначала назначьте ученика на доску.")
         require(data.get("student") == assigned["id"], "Ученик на доске изменился. Откройте домашнее задание снова.")
@@ -377,6 +423,9 @@ class School:
             if action == "delete":
                 result = db.execute(f"DELETE FROM homework WHERE id=? AND {scope}", (task, *params))
             else:
+                if db.execute("SELECT 1 FROM homework_attempts WHERE homework=? AND status='submitted'",
+                              (task,)).fetchone():
+                    raise ApiError(409, "Сначала проверьте сданную работу.")
                 result = db.execute(f"UPDATE homework SET completed=? WHERE id=? AND {scope}",
                                     (int(action == "complete"), task, *params))
             if result.rowcount == 0:
@@ -387,6 +436,8 @@ class School:
         create = data.get("create", task is None)
         require(type(create) is bool and (task is None or is_uuid(task)))
         if create:
+            if assigned["archived"]:
+                raise ApiError(409, "Аккаунт ученика удалён. Выберите действующего ученика.")
             task = task or str(uuid.uuid4())
             inserted = db.execute(
                 "INSERT INTO homework (id,board,student,text,due,lesson) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",

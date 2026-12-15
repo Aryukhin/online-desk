@@ -1,0 +1,220 @@
+import { uid } from "./canvas.js";
+
+const el = id => document.getElementById(id);
+const MAX_SIZE = 10 * 1024 * 1024;
+const MAX_FILES = 5;
+const statuses = { submitted: "На проверке", returned: "На доработке", accepted: "Принято" };
+
+function node(tag, text) {
+  const item = document.createElement(tag);
+  if (text) item.textContent = text;
+  return item;
+}
+
+function button(text, action) {
+  const item = node("button", text);
+  item.type = "button";
+  item.onclick = action;
+  return item;
+}
+
+function upload(url, file, attempt, progress) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", url);
+    request.responseType = "json";
+    request.timeout = 90000;
+    request.setRequestHeader("X-Desk-File-Name", encodeURIComponent(file.name));
+    if (attempt) request.setRequestHeader("X-Desk-Attempt", attempt);
+    request.upload.onprogress = event => {
+      if (event.lengthComputable) progress(Math.round(event.loaded * 100 / event.total));
+    };
+    request.onload = () => {
+      if (request.status >= 200 && request.status < 300) resolve(request.response);
+      else reject(new Error(request.response?.error || "Не удалось загрузить файл."));
+    };
+    request.onerror = request.ontimeout = () => reject(new Error("Связь прервалась. Повторите загрузку."));
+    request.send(file);
+  });
+}
+
+export function setupHomeworkFiles(api) {
+  const dialog = el("homework-files-dialog");
+  const picker = el("homework-file-picker");
+  const drop = el("homework-file-drop");
+  const status = el("homework-file-status");
+  const error = el("homework-file-error");
+  const close = el("homework-files-close");
+  const title = el("homework-files-title");
+  const comment = el("homework-answer");
+  const send = el("homework-send");
+  const review = el("homework-review");
+  const reviewText = el("homework-review-text");
+  const revisedDue = el("homework-revised-due");
+  const accept = el("homework-accept");
+  const revise = el("homework-return");
+  let state;
+  let path;
+  let student;
+  let draft;
+  let busy;
+  let updateParent;
+  let changed;
+  let failedUploads;
+
+  close.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (busy) event.preventDefault(); };
+  dialog.onclose = () => { if (changed) void updateParent?.(); };
+
+  function lock(locked) {
+    busy = locked;
+    for (const control of dialog.querySelectorAll("input, textarea, button")) control.disabled = locked;
+  }
+
+  function setError(text) {
+    error.hidden = !text;
+    error.textContent = text;
+  }
+
+  function fileRows(files, container, editable) {
+    const rows = files.map(file => {
+      const row = node("li");
+      const link = node("a", file.name);
+      link.href = path + "/" + file.id;
+      row.append(link, node("small", Math.ceil(file.size / 1024) + " КБ"));
+      if (editable) {
+        const remove = button("Убрать", () => run(async () => {
+          await api(path + "/" + file.id + "?remove", {});
+          await load();
+        }));
+        remove.setAttribute("aria-label", "Убрать " + file.name);
+        row.append(remove);
+      }
+      return row;
+    });
+    if (!rows.length) rows.push(node("li", "Файлов пока нет."));
+    container.replaceChildren(...rows);
+  }
+
+  function render() {
+    const active = state.attempts.find(attempt => attempt.status === "submitted");
+    const savedDraft = state.attempts.find(attempt => attempt.status === "draft");
+    if (savedDraft) draft = savedDraft.id;
+    const canAnswer = student && state.editable && !state.completed && !active;
+    const canUpload = student ? canAnswer : state.editable;
+    const files = student ? savedDraft?.files || [] : state.files;
+    fileRows(state.files, el("homework-materials"), !student && canUpload);
+    fileRows(files, el("homework-response-files"), canAnswer);
+    el("homework-student-draft").hidden = send.hidden = !canAnswer;
+    drop.hidden = !canUpload || files.length >= MAX_FILES;
+    el("homework-upload-label").textContent = student ? "Прикрепить ответ" : "Прикрепить материалы";
+    const history = state.attempts.filter(item => item.status !== "draft");
+    el("homework-attempt-history").hidden = !history.length;
+    el("homework-attempts").replaceChildren(...history.map(item => {
+      const article = node("article");
+      const date = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
+      const heading = node("strong", statuses[item.status] + " · " + date.format(item.submitted * 1000));
+      const list = node("ul");
+      fileRows(item.files, list, false);
+      article.append(heading);
+      if (item.comment) article.append(node("p", item.comment));
+      if (item.files.length) article.append(list);
+      if (item.review) article.append(node("p", "Комментарий преподавателя — " + item.review));
+      return article;
+    }));
+    review.hidden = student || !state.editable || !active;
+    accept.onclick = () => check(active, "accepted");
+    revise.onclick = () => check(active, "returned");
+  }
+
+  async function load() {
+    state = await api(path);
+    render();
+  }
+
+  async function run(action) {
+    if (busy) return;
+    setError("");
+    lock(true);
+    try {
+      await action();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      lock(false);
+    }
+  }
+
+  function addFiles(items) {
+    const selected = [...items];
+    if (!selected.length || busy || drop.hidden) return;
+    void run(async () => {
+      const count = student ? state.attempts.find(item => item.id === draft)?.files.length || 0 : state.files.length;
+      if (count + selected.length > MAX_FILES) throw new Error("Можно прикрепить до пяти файлов.");
+      if (selected.some(file => !file.size || file.size > MAX_SIZE)) throw new Error("Размер файла должен быть от 1 байта до 10 МиБ.");
+      try {
+        for (const file of selected) {
+          const key = [file.name, file.lastModified, file.size].join("\n");
+          const id = failedUploads.get(key) || uid();
+          failedUploads.set(key, id);
+          await upload(path + "/" + id + "?upload", file, student ? draft : null,
+            percent => { status.textContent = file.name + " · " + percent + "%"; });
+          failedUploads.delete(key);
+          changed = true;
+        }
+        status.textContent = "Файлы сохранены.";
+      } finally {
+        await load();
+      }
+    });
+  }
+
+  picker.onchange = () => {
+    addFiles(picker.files);
+    picker.value = "";
+  };
+  drop.ondragover = event => event.preventDefault();
+  drop.ondrop = event => { event.preventDefault(); addFiles(event.dataTransfer.files); };
+  send.onclick = () => run(async () => {
+    await api(path + "?submit", { attempt: draft, comment: comment.value });
+    comment.value = "";
+    changed = true;
+    await load();
+    status.textContent = "Работа отправлена на проверку.";
+  });
+
+  function check(attempt, decision) {
+    void run(async () => {
+      await api(path + "?review", {
+        attempt: attempt.id, status: decision, comment: reviewText.value,
+        due: decision === "returned" && revisedDue.value ? Math.floor(Date.parse(revisedDue.value) / 1000) : null,
+      });
+      reviewText.value = revisedDue.value = "";
+      changed = true;
+      await load();
+      status.textContent = decision === "accepted" ? "Работа принята." : "Работа возвращена на доработку.";
+    });
+  }
+
+  return async (task, forStudent, refresh) => {
+    if (dialog.open) return;
+    student = forStudent;
+    path = "/api/" + (student ? "student" : "students") + "/homework/" + task.id + "/files";
+    draft = uid();
+    updateParent = refresh;
+    changed = false;
+    failedUploads = new Map();
+    title.textContent = task.title || "Домашнее задание";
+    el("homework-file-instructions").textContent = task.text;
+    comment.value = reviewText.value = revisedDue.value = "";
+    status.textContent = "Загрузка…";
+    setError("");
+    for (const id of ["homework-file-drop", "homework-student-draft", "homework-review", "homework-attempt-history"]) {
+      el(id).hidden = true;
+    }
+    send.hidden = true;
+    el("homework-materials").replaceChildren();
+    dialog.showModal();
+    await run(async () => { await load(); status.textContent = ""; });
+  };
+}

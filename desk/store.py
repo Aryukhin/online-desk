@@ -133,7 +133,7 @@ class Store:
         return token
 
     def snapshot(self, db, board):
-        rows = db.execute("SELECT * FROM objects WHERE board=? AND value IS NOT NULL ORDER BY position", (board,))
+        rows = db.execute("SELECT * FROM objects WHERE board=? AND value IS NOT NULL ORDER BY position,rowid", (board,))
         return [self.object_record(row) for row in rows]
 
     @staticmethod

@@ -1008,6 +1008,12 @@ export class BoardCanvas {
     const pType = event.pointerType || "mouse";
     if (this.activePenId !== null && pType !== "pen") return;
     if (pType !== "pen" && this.drag && this.drag.input !== pType) return;
+    if (event.button === 0 && !this.drag
+        && (pType !== "touch" || performance.now() - this.lastPenUp >= PALM_COOLDOWN_MS)
+        && this.callbacks.place?.(this.world(this.screen(event, true)))) {
+      event.preventDefault();
+      return;
+    }
     // A touch rejected at pointerdown stays rejected until it lifts.
     if (pType === "touch") {
       if (performance.now() - this.lastPenUp < PALM_COOLDOWN_MS) return;

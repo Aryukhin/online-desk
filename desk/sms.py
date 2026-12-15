@@ -61,6 +61,7 @@ def send_reminders(store, send_sms=None, now=None, messengers=None):
                    JOIN board_students a ON a.board=h.board AND a.student=h.student
                    JOIN students s ON s.id=h.student
                    WHERE h.reminder='pending' AND h.completed=0 AND h.due>? AND h.due<=?
+                     AND NOT EXISTS (SELECT 1 FROM homework_attempts t WHERE t.homework=h.id AND t.status='submitted')
                      AND ((? AND s.reminder_channel='sms' AND s.phone IS NOT NULL)
                        OR (? AND s.reminder_channel='telegram' AND s.telegram_chat IS NOT NULL)
                        OR (? AND s.reminder_channel='whatsapp' AND s.whatsapp_phone IS NOT NULL))

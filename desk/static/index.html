@@ -84,6 +84,7 @@
       <a class="brand" href="/student"><span class="monogram" aria-hidden="true">∿</span> Онлайн-доска</a>
       <nav class="school-nav" aria-label="Кабинет ученика">
         <a data-section="today" href="/student">Главная</a>
+        <a data-section="plan" href="/student?section=plan">План</a>
         <a data-section="lessons" href="/student?section=lessons">Занятия</a>
         <a data-section="homework" href="/student?section=homework">Домашние задания</a>
         <a data-section="profile" href="/student?section=profile">Профиль</a>
@@ -94,6 +95,7 @@
       <header class="library-header"><h1 id="portal-name">Кабинет ученика</h1></header>
       <p id="student-cabinet-error" class="error" role="alert" hidden></p>
       <div id="student-recent" class="cabinet-feature" hidden></div>
+      <section id="student-plan" class="study-plan" aria-label="План обучения" hidden></section>
       <section id="student-homework" class="school-panel" aria-labelledby="portal-homework-title" hidden>
           <h2 id="portal-homework-title">Домашние задания</h2>
           <div id="student-homework-filters"></div>
@@ -272,6 +274,8 @@
             <button type="button" id="undo" title="Отменить моё действие (Ctrl или ⌘ + Z)"><span aria-hidden="true">↶</span>Отмена</button>
             <button type="button" id="redo" title="Повторить действие (Ctrl или ⌘ + Shift + Z)"><span aria-hidden="true">↷</span>Повтор</button>
             <button type="button" id="edit-selected" title="Изменить выбранный текст" disabled><span aria-hidden="true">✎</span>Править</button>
+            <button type="button" id="copy-selection" title="Копировать выделение (Ctrl или ⌘ + C)" disabled>Копировать</button>
+            <button type="button" id="paste-selection" title="Выбрать место вставки (Ctrl или ⌘ + V)" aria-pressed="false" disabled>Вставить</button>
             <button type="button" id="erase" title="Удалить выбранное (Delete)" disabled><span aria-hidden="true">×</span>Удалить</button>
           </div>
         </div>
@@ -429,16 +433,59 @@
         <textarea id="homework-text" rows="4" maxlength="4000" required></textarea>
         <label for="homework-due">Срок сдачи по местному времени</label>
         <input id="homework-due" type="datetime-local" required>
-        <button type="submit" class="primary">Сохранить задание</button>
+        <div class="dialog-actions">
+          <button type="submit" id="homework-save-files">Сохранить и прикрепить файлы</button>
+          <button type="submit" class="primary">Сохранить задание</button>
+        </div>
       </form>
       <p id="homework-error" role="alert" class="error" hidden></p>
       <div class="dialog-actions"><button type="button" data-close="homework-dialog">Закрыть</button></div>
+    </div>
+  </dialog>
+  <dialog id="homework-files-dialog" aria-labelledby="homework-files-title">
+    <h2 id="homework-files-title">Домашнее задание</h2>
+    <p id="homework-file-instructions" class="homework-prose"></p>
+    <section>
+      <h3>Материалы преподавателя</h3>
+      <ul id="homework-materials" class="homework-files"></ul>
+    </section>
+    <section id="homework-student-draft" class="school-form" hidden>
+      <h3>Мой ответ</h3>
+      <ul id="homework-response-files" class="homework-files"></ul>
+      <label for="homework-answer">Комментарий к работе</label>
+      <textarea id="homework-answer" rows="3" maxlength="4000"></textarea>
+    </section>
+    <div id="homework-file-drop" class="file-drop" hidden>
+      <label for="homework-file-picker" id="homework-upload-label">Прикрепить файлы</label>
+      <input id="homework-file-picker" type="file" multiple accept=".pdf,.docx,.jpg,.jpeg,.png">
+      <small>До 5 файлов, каждый до 10 МиБ. PDF, DOCX, JPG или PNG.</small>
+    </div>
+    <section id="homework-attempt-history" hidden>
+      <h3>История сдачи</h3>
+      <div id="homework-attempts" class="school-form"></div>
+    </section>
+    <section id="homework-review" class="school-form" hidden>
+      <label for="homework-review-text">Комментарий преподавателя</label>
+      <textarea id="homework-review-text" rows="3" maxlength="4000"></textarea>
+      <label for="homework-revised-due">Новый срок доработки (по желанию)</label>
+      <input id="homework-revised-due" type="datetime-local">
+      <div class="dialog-actions">
+        <button type="button" id="homework-return">Вернуть на доработку</button>
+        <button type="button" id="homework-accept" class="primary">Принять</button>
+      </div>
+    </section>
+    <p id="homework-file-status" role="status"></p>
+    <p id="homework-file-error" class="error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" id="homework-files-close">Закрыть</button>
+      <button type="button" id="homework-send" class="primary" hidden>Сдать работу</button>
     </div>
   </dialog>
   <dialog id="profile-dialog" aria-labelledby="profile-title">
     <h2 id="profile-title">Карточка ученика</h2>
     <div class="profile-tabs" role="group" aria-label="Разделы карточки">
       <button type="button" data-profile-tab="overview">Обзор</button>
+      <button type="button" data-profile-tab="plan">План</button>
       <button type="button" data-profile-tab="lessons">Занятия</button>
       <button type="button" data-profile-tab="homework">Домашние задания</button>
       <button type="button" data-profile-tab="notes">Личные заметки</button>
@@ -467,6 +514,35 @@
       </div>
     </form>
     <button id="profile-details-close" type="button" data-close="profile-dialog" hidden>Закрыть</button>
+  </dialog>
+  <dialog id="topic-dialog" aria-labelledby="topic-heading">
+    <form id="topic-editor" class="school-form">
+      <h2 id="topic-heading"></h2>
+      <div id="topic-fields" class="school-form">
+        <label for="topic-title">Тема</label>
+        <input id="topic-title" maxlength="100" required placeholder="Например, квадратные уравнения">
+        <label for="topic-description">Что изучим</label>
+        <textarea id="topic-description" rows="4" maxlength="1500" placeholder="Цель, примеры или план работы"></textarea>
+        <div class="topic-options">
+          <label>Статус
+            <select id="topic-status">
+              <option value="next">Впереди</option>
+              <option value="current">Изучаем</option>
+              <option value="done">Пройдено</option>
+            </select>
+          </label>
+          <label>Место в плане<select id="topic-position"></select></label>
+        </div>
+        <p id="topic-hint"></p>
+      </div>
+      <p id="topic-detail"></p>
+      <p id="topic-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="topic-remove">Удалить</button>
+        <button type="button" id="topic-close">Отмена</button>
+        <button type="submit" class="primary" id="topic-save">Сохранить</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="lessons-dialog" aria-labelledby="lessons-title">
     <div class="school-form">

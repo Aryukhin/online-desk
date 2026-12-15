@@ -1,6 +1,7 @@
 import time
 from urllib.parse import parse_qs
 
+from .plan import read_plan
 from .protocol import is_uuid, require, text_field
 
 PAGE_SIZE = 24
@@ -24,8 +25,11 @@ LESSONS = """
 """
 HOMEWORK = """
     SELECT h.id,h.board,h.student,h.text,h.due,h.completed,h.lesson,l.day,s.name AS student_name,
-           COALESCE(lb.title,b.title) AS title
-    FROM homework h JOIN board_students a ON a.board=h.board AND a.student=h.student
+           a.student IS NOT NULL AS assigned, s.archived,
+           COALESCE(lb.title,b.title) AS title,
+           (SELECT status FROM homework_attempts t WHERE t.homework=h.id AND t.status!='draft'
+            ORDER BY t.submitted DESC,t.rowid DESC LIMIT 1) AS submission_status
+    FROM homework h LEFT JOIN board_students a ON a.board=h.board AND a.student=h.student
     JOIN boards b ON b.id=h.board JOIN students s ON s.id=h.student
     LEFT JOIN lessons l ON l.id=h.lesson LEFT JOIN boards lb ON lb.id=l.id
 """
@@ -36,6 +40,7 @@ STUDENTS = """
             WHERE a.student=s.id ORDER BY b.updated DESC,b.id LIMIT 1) AS recent_board
     FROM students s LEFT JOIN student_profiles p ON p.student=s.id
     LEFT JOIN password_reset_requests r ON r.student=s.id
+    WHERE s.archived=0
 """
 
 
@@ -44,7 +49,7 @@ def cabinet_data(db, query, student):
     get = lambda key, default="": values.get(key, [default])[0]
     section = get("section", "today")
     teacher = student is None
-    allowed = {"today", "boards", "lessons", "homework", "profile"}
+    allowed = {"today", "boards", "lessons", "homework", "profile", "plan"}
     if teacher:
         allowed.add("students")
     require(section in allowed)
@@ -52,7 +57,7 @@ def cabinet_data(db, query, student):
     require(page.isascii() and page.isdigit() and 1 <= len(page) <= 5 and int(page) > 0)
     q, person, subject, status = (get(key) for key in ("q", "person", "subject", "status"))
     require(all(text_field(value, 160, allow_empty=True) for value in (q, person, subject, status)))
-    require(status in ("", "open", "overdue", "done"))
+    require(status in ("", "open", "overdue", "review", "done"))
     db.create_function("search_key", 1, lambda value: (value or "").casefold())
     student_id = student["id"] if student else ""
     scope = student_id or person
@@ -75,13 +80,18 @@ def cabinet_data(db, query, student):
             owned = [("student=?", scope)]
         else:
             owned = [("instr(search_key(student_name),?)>0", scope.strip().casefold())]
+    homework_scope = owned + ([("assigned=?", 1)] if student else [])
+    upcoming = owned + [("assigned=?", 1), ("archived=?", 0), ("completed=?", 0)]
     if section == "today":
         return {
             "recent": next(iter(select(BOARDS, owned, "updated DESC,id", 1)), None),
-            "homework": select(HOMEWORK, owned + [("completed=?", 0), ("due>=?", now)], "due,id", 3),
-            "overdue": select(HOMEWORK, owned + [("completed=?", 0), ("due<?", now)], "due DESC,id", 3),
+            "homework": select(HOMEWORK, upcoming + [("due>=?", now)], "due,id", 3),
+            "overdue": select(HOMEWORK, upcoming + [("due<?", now)], "due DESC,id", 3),
             "resets": select(STUDENTS, [("(password_reset IS NOT NULL)=?", 1)], "name,id", 5) if teacher else [],
         }
+    if section == "plan":
+        require(is_uuid(scope))
+        return {"plan": read_plan(db, scope)}
     if section == "profile":
         return {}
     sources = {
@@ -91,7 +101,7 @@ def cabinet_data(db, query, student):
         "students": (STUDENTS, "search_key(name),id", "name||' '||username"),
     }
     source, order, search = sources[section]
-    conditions = [] if section == "students" else owned
+    conditions = [] if section == "students" else (homework_scope if section == "homework" else owned)
     if q.strip():
         conditions.append((f"instr(search_key({search}),?)>0", q.strip().casefold()))
     if section == "students" and subject.strip():
@@ -102,8 +112,12 @@ def cabinet_data(db, query, student):
             if bound:
                 require(len(bound) <= 13 and bound.removeprefix("-").isascii() and bound.removeprefix("-").isdigit())
                 conditions.append((comparison, int(bound)))
+    if section == "homework" and status in ("open", "overdue", "review") and teacher:
+        conditions.extend([("assigned=?", 1), ("archived=?", 0)])
     if section == "homework" and status:
         conditions.append(("completed=?", int(status == "done")))
+        if status == "review":
+            conditions.append(("submission_status=?", "submitted"))
         if status == "overdue":
             conditions.append(("due<?", now))
     items = select(source, conditions, order, offset=(int(page) - 1) * PAGE_SIZE)
