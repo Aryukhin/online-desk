@@ -1,0 +1,25 @@
+[Unit]
+Description=Online Desk private Telegram monitoring bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=desk-monitor-feed
+StateDirectory=online-desk-bot
+StateDirectoryMode=0700
+EnvironmentFile=/etc/online-desk-bot/config
+LoadCredential=telegram:/etc/online-desk-bot/telegram.json
+ExecStart=/usr/bin/python3 -B /usr/local/lib/online-desk-monitor/bot.py
+Restart=always
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=96M
+CPUWeight=20
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+[Unit]
+Description=Online Desk health and resource monitoring
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=online-desk-monitor
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/online-desk-monitor/config
+ExecStart=/usr/bin/python3 -B /usr/local/lib/online-desk-monitor/monitor.py collect
+TimeoutStartSec=25s
+MemoryMax=64M
+CPUWeight=20
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

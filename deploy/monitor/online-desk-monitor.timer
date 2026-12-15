@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Online Desk health monitoring every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

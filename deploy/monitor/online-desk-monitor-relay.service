@@ -1,0 +1,20 @@
+[Unit]
+Description=Restricted Telegram relay for Online Desk monitoring
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/online-desk-monitor/relay
+LoadCredential=relay_key:/etc/online-desk-monitor/relay_key
+LoadCredential=known_hosts:/etc/online-desk-monitor/relay_known_hosts
+ExecStart=/usr/bin/ssh -F /dev/null -NT -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=desk-monitor-relay -o UserKnownHostsFile=%d/known_hosts -o GlobalKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ConnectTimeout=8 -o ServerAliveInterval=30 -o ServerAliveCountMax=2 -i %d/relay_key -l desk-monitor-relay -p ${MONITOR_RELAY_SSH_PORT} -L 127.0.0.1:12443:api.telegram.org:443 ${MONITOR_RELAY_HOST}
+Restart=on-failure
+RestartSec=10s
+MemoryMax=32M
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
