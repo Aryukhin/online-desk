@@ -186,7 +186,17 @@ def main():
         photo.value.set_files([
             {"name": "Фото решения.png", "mimeType": "image/png", "buffer": image},
             {"name": "Вторая страница.jpg", "mimeType": "image/jpeg", "buffer": rotated},
+            *[
+                {"name": f"Фото {number}.png", "mimeType": "image/png", "buffer": image}
+                for number in range(3, 7)
+            ],
         ])
+        expect(student.locator("#homework-response-files")).to_contain_text("Фото 6.png")
+        expect(student.get_by_role("button", name="Добавить фото")).to_be_enabled()
+        student.locator("#homework-file-picker").set_input_files({
+            "name": "Фото 7.png", "mimeType": "image/png", "buffer": image,
+        })
+        expect(student.locator("#homework-response-files")).to_contain_text("Фото 7.png")
         expect(student.locator("#homework-response-files")).to_contain_text("Фото решения.png")
         expect(student.locator("#homework-response-files")).to_contain_text("Вторая страница.jpg")
         expect(student.locator("#homework-response-export").get_by_role(
@@ -241,7 +251,7 @@ def main():
                 await task.destroy();
             }
         }""", pdf_contents)
-        assert pages == ["portrait", "landscape"], pages
+        assert pages == ["portrait", "landscape", *["portrait"] * 5], pages
         with teacher.expect_download() as photo_download:
             teacher.get_by_role("link", name="Скачать Фото решения.png", exact=True).click()
         assert photo_download.value.path().read_bytes() == image

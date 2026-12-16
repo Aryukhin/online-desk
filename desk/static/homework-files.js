@@ -3,7 +3,9 @@ import { renderPdf } from "./pdf-preview.js";
 
 const el = id => document.getElementById(id);
 const MAX_SIZE = 10 * 1024 * 1024;
-const MAX_FILES = 5;
+const MAX_DOCUMENTS = 5;
+const PHOTO_MIMES = new Set(["image/jpeg", "image/png"]);
+const isPhoto = file => file.mime ? PHOTO_MIMES.has(file.mime) : /\.(?:jpe?g|png)$/i.test(file.name.trim());
 const statuses = { submitted: "На проверке", returned: "На доработке", accepted: "Принято" };
 
 function node(tag, text) {
@@ -151,7 +153,7 @@ export function setupHomeworkFiles(api) {
   }
 
   function photoPdfButton(attempt) {
-    if (!attempt?.files.some(file => file.mime === "image/jpeg" || file.mime === "image/png")) return null;
+    if (!attempt?.files.some(isPhoto)) return null;
     return button("Скачать фото одним PDF", () => run(async () => {
       status.textContent = "Собираем PDF…";
       try {
@@ -188,9 +190,12 @@ export function setupHomeworkFiles(api) {
     const draftPdf = photoPdfButton(savedDraft);
     el("homework-response-export").replaceChildren(...(draftPdf ? [draftPdf] : []));
     el("homework-student-draft").hidden = send.hidden = !canAnswer;
-    drop.hidden = !canUpload || files.length >= MAX_FILES;
-    addPhoto.hidden = !canAnswer || files.length >= MAX_FILES;
+    drop.hidden = !canUpload || (!student && files.length >= MAX_DOCUMENTS);
+    addPhoto.hidden = !canAnswer;
     el("homework-upload-label").textContent = student ? "Прикрепить файлы к ответу" : "Прикрепить материалы";
+    el("homework-upload-help").textContent = student
+      ? "Фото JPG и PNG без ограничения по количеству. До 5 документов PDF или DOCX. Каждый файл до 10 МиБ."
+      : "До 5 файлов, каждый до 10 МиБ. PDF, DOCX, JPG или PNG.";
     const history = state.attempts.filter(item => item.status !== "draft");
     el("homework-attempt-history").hidden = !history.length;
     el("homework-attempts").replaceChildren(...history.map(item => {
@@ -234,8 +239,11 @@ export function setupHomeworkFiles(api) {
     const selected = [...items];
     if (!selected.length || busy || drop.hidden) return;
     void run(async () => {
-      const count = student ? state.attempts.find(item => item.id === draft)?.files.length || 0 : state.files.length;
-      if (count + selected.length > MAX_FILES) throw new Error("Можно прикрепить до пяти файлов.");
+      const existing = student ? state.attempts.find(item => item.id === draft)?.files || [] : state.files;
+      const count = files => student ? files.filter(file => !isPhoto(file)).length : files.length;
+      if (count(existing) + count(selected) > MAX_DOCUMENTS) {
+        throw new Error(student ? "Можно прикрепить до пяти документов." : "Можно прикрепить до пяти файлов.");
+      }
       if (selected.some(file => !file.size || file.size > MAX_SIZE)) throw new Error("Размер файла должен быть от 1 байта до 10 МиБ.");
       try {
         for (const file of selected) {

@@ -240,14 +240,17 @@ class SchoolTests(unittest.TestCase):
         export = "/" + attempt + "?photos-pdf"
         _, outsider = self.register("boris")
 
+        def upload_file(attempt_id, filename, data):
+            headers = {"X-Desk-File-Name": quote(filename), "X-Desk-Attempt": attempt_id}
+            request = Request(self.base + student + "/" + identity() + "?upload", data, headers)
+            with self.student.http.open(request) as reply:
+                self.assertEqual(reply.status, 201)
+
         def upload_photo(attempt_id, filename, format):
             data = BytesIO()
             with Image.new("RGB", (60, 40), "blue") as image:
                 image.save(data, format)
-            headers = {"X-Desk-File-Name": quote(filename), "X-Desk-Attempt": attempt_id}
-            request = Request(self.base + student + "/" + identity() + "?upload", data.getvalue(), headers)
-            with self.student.http.open(request) as reply:
-                self.assertEqual(reply.status, 201)
+            upload_file(attempt_id, filename, data.getvalue())
 
         def download(client, path):
             with client.http.open(self.base + path) as reply:
@@ -269,11 +272,14 @@ class SchoolTests(unittest.TestCase):
 
         self.teacher.call(teacher + "?review", {"attempt": attempt, "status": "returned", "comment": "Ещё раз"})
         next_attempt = identity()
-        upload_photo(next_attempt, "Лист А.png", "PNG")
-        upload_photo(next_attempt, "Лист Б.png", "PNG")
+        for number in range(1, 6):
+            upload_file(next_attempt, f"Документ {number}.pdf", b"%PDF-1.5\n%%EOF\n")
+        for number in range(1, 8):
+            upload_photo(next_attempt, f"Лист {number}.png", "PNG")
+        self.assert_http(409, lambda: upload_file(next_attempt, "Шестой документ.pdf", b"%PDF-1.5\n%%EOF\n"))
         self.student.call(student + "?submit", {"attempt": next_attempt})
         self.assertIn(b"/Count 1", download(self.teacher, teacher + export))
-        self.assertIn(b"/Count 2", download(self.teacher, teacher + "/" + next_attempt + "?photos-pdf"))
+        self.assertIn(b"/Count 7", download(self.teacher, teacher + "/" + next_attempt + "?photos-pdf"))
         self.teacher.call(f"/api/students/homework/{task}/delete", {})
         self.assert_http(404, lambda: download(self.teacher, teacher + export))
 

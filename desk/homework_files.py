@@ -20,7 +20,7 @@ from .protocol import ApiError, is_uuid, require, text_field
 
 CHUNK = 64 * 1024
 MAX_FILE = 10 * 1024 * 1024
-MAX_FILES = 5
+MAX_DOCUMENTS = 5
 ASSIGNMENT_CONTENT_TYPE = "application/vnd.online-desk.homework-file"
 MAX_METADATA = 32 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
@@ -348,10 +348,15 @@ class HomeworkFiles:
         if attempt is not None:
             self.can_submit(db, homework)
             self.open_draft(db, task, attempt, now)
-        count = db.execute("SELECT count(*) FROM homework_files WHERE homework=? AND attempt IS ?",
-                           (task, attempt)).fetchone()[0]
-        if count >= MAX_FILES:
-            raise ApiError(409, "Прикрепите до пяти файлов.")
+        if attempt is None or uploaded.mime not in PHOTO_MIMES:
+            count = db.execute(
+                """SELECT count(*) FROM homework_files
+                   WHERE homework=? AND attempt IS ? AND (attempt IS NULL OR mime NOT IN (?,?))""",
+                (task, attempt, *PHOTO_MIMES),
+            ).fetchone()[0]
+            if count >= MAX_DOCUMENTS:
+                limit = "Прикрепите до пяти документов." if attempt is not None else "Прикрепите до пяти файлов."
+                raise ApiError(409, limit)
         used = db.execute("SELECT COALESCE(SUM(size),0) FROM homework_files").fetchone()[0]
         if used + uploaded.size > MAX_TOTAL:
             raise ApiError(507, "Исчерпано место для вложений.")
