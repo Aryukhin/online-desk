@@ -357,6 +357,20 @@ class Store:
             res["skipped"] = True
         return res
 
+    @staticmethod
+    def _can_redo_object(db, board, actor, cand, expected_after, cur):
+        if cur is None:
+            return False
+        if cur["revision"] == cand["id"]:
+            return True
+        if cur["source"] != expected_after["source"] or cur["value"] != expected_after["value"]:
+            return False
+        return db.execute(
+            """SELECT 1 FROM operations WHERE board=? AND id=? AND actor=?
+               AND kind='redo' AND status='applied' AND seq>?""",
+            (board, cur["revision"], actor, cand["seq"]),
+        ).fetchone() is not None
+
     def _apply_redo(self, db, board, actor, op):
         candidates = db.execute(
             """SELECT * FROM operations WHERE board=? AND actor=? AND kind='undo'
@@ -379,7 +393,7 @@ class Store:
                 for ub, ua in zip(undo_before, undo_after):
                     row = db.execute("SELECT * FROM objects WHERE board=? AND id=?", (board, ua["id"])).fetchone()
                     cur = self.object_record(row) if row else None
-                    if cur is None or cur["revision"] != cand["id"]:
+                    if not self._can_redo_object(db, board, actor, cand, ua, cur):
                         ok = False
                         break
                     cur_befores.append(cur)
@@ -396,7 +410,7 @@ class Store:
                 object_id = undo_after["id"]
                 row = db.execute("SELECT * FROM objects WHERE board=? AND id=?", (board, object_id)).fetchone()
                 cur = self.object_record(row) if row else None
-                if cur is None or cur["revision"] != cand["id"]:
+                if not self._can_redo_object(db, board, actor, cand, undo_after, cur):
                     had_conflict = True
                     continue
                 chosen = cand

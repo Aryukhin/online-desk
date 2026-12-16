@@ -716,7 +716,7 @@ class Workspace {
         const entry = undoStack.pop();
         if (!entry) continue;
         for (const rec of entry.records) {
-          if (rec.before) objects.set(rec.id, rec.before);
+          if (rec.before) objects.set(rec.id, { ...rec.before, revision: op.id });
           else objects.delete(rec.id);
         }
         redoStack.push(entry);
@@ -724,7 +724,7 @@ class Workspace {
         const entry = redoStack.pop();
         if (!entry) continue;
         for (const rec of entry.records) {
-          if (rec.after) objects.set(rec.id, rec.after);
+          if (rec.after) objects.set(rec.id, { ...rec.after, revision: op.id });
           else objects.delete(rec.id);
         }
         undoStack.push(entry);

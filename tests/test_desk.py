@@ -297,6 +297,150 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(redone["status"], "applied")
         self.assertEqual(self.sync()["objects"], [])
 
+    def test_multiple_redos_restore_edits_and_delete_with_strict_writes(self):
+        create = put(stroke("#17253d"))
+        self.assertEqual(self.op(create)["status"], "applied")
+        move = put({**stroke("#14795c"), "points": [[40, 50], [60, 70]]}, create["object"], create["id"])
+        self.assertEqual(self.op(move)["status"], "applied")
+        delete_op = {"id": identity(), "kind": "delete", "object": create["object"], "expected": move["id"]}
+        self.assertEqual(self.op(delete_op)["status"], "applied")
+        self.assertEqual(self.sync()["objects"], [])
+
+        u1 = self.undo()
+        u2 = self.undo()
+        u3 = self.undo()
+        self.assertEqual(u1["change"]["value"], move["value"])
+        self.assertEqual(u2["change"]["value"], create["value"])
+        self.assertIsNone(u3["change"]["value"])
+        self.assertEqual(self.sync()["objects"], [])
+
+        r1_op = {"id": identity(), "kind": "redo"}
+        r1 = self.op(r1_op)
+        self.assertEqual(r1["status"], "applied")
+        self.assertEqual(r1["change"]["revision"], r1_op["id"])
+        self.assertEqual(r1["change"]["source"], create["id"])
+        self.assertEqual(r1["change"]["value"], create["value"])
+        self.assertEqual(self.op(r1_op), r1)
+
+        # Ordinary writes still require the fresh revision from r1.
+        self.assertEqual(self.op(put(stroke("#c53947"), create["object"], create["id"]))["status"], "conflict")
+        self.assertEqual(self.op(put(stroke("#c53947"), create["object"], u2["id"]))["status"], "conflict")
+
+        r2_op = {"id": identity(), "kind": "redo"}
+        r2 = self.op(r2_op)
+        self.assertEqual(r2["status"], "applied")
+        self.assertEqual(r2["change"]["revision"], r2_op["id"])
+        self.assertEqual(r2["change"]["source"], move["id"])
+        self.assertEqual(r2["change"]["value"], move["value"])
+        self.assertEqual(self.op(r2_op), r2)
+
+        r3_op = {"id": identity(), "kind": "redo"}
+        r3 = self.op(r3_op)
+        self.assertEqual(r3["status"], "applied")
+        self.assertEqual(r3["change"]["revision"], r3_op["id"])
+        self.assertEqual(r3["change"]["source"], delete_op["id"])
+        self.assertIsNone(r3["change"]["value"])
+        self.assertEqual(self.sync()["objects"], [])
+        self.assertEqual(self.redo()["status"], "empty")
+
+        # Undoing again and writing a new edit invalidates the redo stack.
+        u4 = self.undo()
+        self.assertEqual(u4["status"], "applied")
+        self.assertEqual(u4["change"]["value"], move["value"])
+        edit_after = put({**stroke("#275fe5"), "points": [[80, 90], [95, 100]]}, create["object"], u4["id"])
+        self.assertEqual(self.op(edit_after)["status"], "applied")
+        self.assertEqual(self.redo()["status"], "empty")
+        objects = self.sync()["objects"]
+        self.assertEqual(len(objects), 1)
+        self.assertEqual(objects[0]["revision"], edit_after["id"])
+        self.assertEqual(objects[0]["source"], edit_after["id"])
+        self.assertEqual(objects[0]["value"], edit_after["value"])
+
+    def test_overlapping_batch_redo_and_no_partial_restore_after_collaborator_edit(self):
+        a = put(stroke("#17253d"))
+        b = put(stroke("#c53947"))
+        self.assertEqual(self.op(a)["status"], "applied")
+        self.assertEqual(self.op(b)["status"], "applied")
+        moved_a = {**a["value"], "points": [[50, 50], [60, 60]]}
+        moved_b = {**b["value"], "points": [[70, 70], [80, 80]]}
+        batch_move = {
+            "id": identity(),
+            "kind": "batch",
+            "ops": [
+                {"kind": "put", "object": a["object"], "expected": a["id"], "value": moved_a},
+                {"kind": "put", "object": b["object"], "expected": b["id"], "value": moved_b},
+            ],
+        }
+        self.assertEqual(self.op(batch_move)["status"], "applied")
+        batch_del = {
+            "id": identity(),
+            "kind": "batch",
+            "ops": [
+                {"kind": "delete", "object": a["object"], "expected": batch_move["id"]},
+                {"kind": "delete", "object": b["object"], "expected": batch_move["id"]},
+            ],
+        }
+        self.assertEqual(self.op(batch_del)["status"], "applied")
+
+        u1 = self.undo()
+        u2 = self.undo()
+        u3 = self.undo()
+        self.assertEqual(u1["status"], "applied")
+        self.assertEqual(u2["status"], "applied")
+        self.assertEqual(u3["status"], "applied")
+        self.assertEqual([item["id"] for item in self.sync()["objects"]], [a["object"]])
+
+        r1_op = {"id": identity(), "kind": "redo"}
+        r1 = self.op(r1_op)
+        self.assertEqual(r1["status"], "applied")
+        self.assertEqual(r1["change"]["id"], b["object"])
+        self.assertEqual(r1["change"]["revision"], r1_op["id"])
+        self.assertEqual(r1["change"]["source"], b["id"])
+
+        # Redo batch_move when `a` still has u2's revision and `b` has r1's redo revision.
+        r2_op = {"id": identity(), "kind": "redo"}
+        r2 = self.op(r2_op)
+        self.assertEqual(r2["status"], "applied")
+        self.assertEqual(len(r2["changes"]), 2)
+        self.assertTrue(all(change["revision"] == r2_op["id"] for change in r2["changes"]))
+        self.assertTrue(all(change["source"] == batch_move["id"] for change in r2["changes"]))
+        self.assertEqual({change["id"]: change["value"] for change in r2["changes"]},
+                         {a["object"]: moved_a, b["object"]: moved_b})
+        self.assertEqual(self.op(r2_op), r2)
+
+        r3_op = {"id": identity(), "kind": "redo"}
+        r3 = self.op(r3_op)
+        self.assertEqual(r3["status"], "applied")
+        self.assertTrue(all(change["revision"] == r3_op["id"] for change in r3["changes"]))
+        self.assertTrue(all(change["source"] == batch_del["id"] for change in r3["changes"]))
+        self.assertTrue(all(change["value"] is None for change in r3["changes"]))
+        self.assertEqual(self.sync()["objects"], [])
+
+        # Collaborator edits one batch member after undo: redo must conflict with no partial restore.
+        self.assertEqual(self.undo()["status"], "applied")
+        u5 = self.undo()
+        self.assertEqual(u5["status"], "applied")
+        guest_val = {**b["value"], "points": [[90, 90], [100, 100]]}
+        guest_edit = put(guest_val, b["object"], u5["id"])
+        self.assertEqual(self.op(guest_edit, self.guest)["status"], "applied")
+
+        self.assertEqual(self.redo()["status"], "conflict")
+        by_id = {item["id"]: item for item in self.sync()["objects"]}
+        self.assertEqual(by_id[a["object"]]["value"], a["value"])
+        self.assertEqual(by_id[a["object"]]["revision"], u5["id"])
+        self.assertEqual(by_id[b["object"]]["value"], guest_val)
+        self.assertEqual(by_id[b["object"]]["revision"], guest_edit["id"])
+
+        # Even if the collaborator undoes their edit, another actor's undo is not a valid redo predecessor.
+        guest_undo = self.undo(self.guest)
+        self.assertEqual(guest_undo["status"], "applied")
+        self.assertEqual(self.redo()["status"], "conflict")
+        by_id = {item["id"]: item for item in self.sync()["objects"]}
+        self.assertEqual(by_id[a["object"]]["value"], a["value"])
+        self.assertEqual(by_id[a["object"]]["revision"], u5["id"])
+        self.assertEqual(by_id[b["object"]]["value"], b["value"])
+        self.assertEqual(by_id[b["object"]]["revision"], guest_undo["id"])
+
     def test_image_upload_accepts_mime_parameters(self):
         request = Request(self.base + self.path + "/assets", data=b"\x89PNG\r\n\x1a\n", headers={
             "X-Desk-Client": self.teacher.actor,

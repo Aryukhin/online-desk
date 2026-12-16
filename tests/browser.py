@@ -98,6 +98,153 @@ def verify(page, board, condition):
     raise AssertionError(state(page, board))
 
 
+def queued_ops(page, board, count):
+    page.wait_for_function(
+        """async ([board, expected]) => {
+            const db = await new Promise((resolve) => {
+                const r = indexedDB.open("online-desk", 2);
+                r.onsuccess = () => resolve(r.result);
+            });
+            return new Promise((resolve) => {
+                const r = db.transaction("queue").objectStore("queue").getAll();
+                r.onsuccess = () => {
+                    db.close();
+                    resolve(r.result.filter((item) => item.board.startsWith(board + ":")).length === expected);
+                };
+            });
+        }""",
+        arg=[board, count],
+        timeout=7000,
+    )
+    return page.evaluate(
+        """async (board) => {
+            const db = await new Promise((resolve) => {
+                const r = indexedDB.open("online-desk", 2);
+                r.onsuccess = () => resolve(r.result);
+            });
+            return new Promise((resolve) => {
+                const r = db.transaction("queue").objectStore("queue").getAll();
+                r.onsuccess = () => {
+                    db.close();
+                    resolve(r.result.filter((item) => item.board.startsWith(board + ":")).map((item) => item.op));
+                };
+            });
+        }""",
+        board,
+    )
+
+
+def check_offline_undo_redo_follow_up(browser, url):
+    teacher_context = browser.new_context(viewport={"width": 1200, "height": 780})
+    guest_context = browser.new_context(viewport={"width": 1100, "height": 760})
+    teacher = teacher_context.new_page()
+    guest = guest_context.new_page()
+    errors = []
+    teacher.on("pageerror", lambda error: errors.append(str(error)))
+    guest.on("pageerror", lambda error: errors.append(str(error)))
+
+    def open_temp_board(title):
+        teacher.goto(url + "/teacher?section=boards")
+        teacher.get_by_role("button", name="Новая доска").click()
+        teacher.get_by_label("Название", exact=True).fill(title)
+        teacher.get_by_role("button", name="Сохранить", exact=True).click()
+        saved(teacher)
+        board = urlparse(teacher.url).path.split("/")[-1]
+        invite = state(teacher, board)["invite"]
+        guest.goto(url + "/join/" + board + "#" + invite)
+        saved(guest)
+        return board
+
+    teacher.goto(url + "/teacher")
+    teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
+    teacher.get_by_role("button", name="Войти").click()
+    teacher.get_by_role("link", name="Мои доски").click()
+    expect(teacher.get_by_role("button", name="Новая доска")).to_be_visible(timeout=7000)
+
+    # Scenario 1: offline create, move, undo, then another move.
+    undo_board = open_temp_board("Офлайн-отмена")
+    teacher_context.set_offline(True)
+    expect(teacher.locator("#status")).to_have_text("Нет связи")
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    draw(teacher, (360, 220), (480, 220))
+    pixel(teacher, (420, 220), "#275fe5")
+    teacher.get_by_role("button", name="Выбор", exact=True).click()
+    draw(teacher, (420, 220), (420, 320))
+    pixel(teacher, (420, 320), "#275fe5")
+    teacher.get_by_role("button", name="Отмена", exact=True).click()
+    pixel(teacher, (420, 220), "#275fe5")
+    pixel(teacher, (420, 320), "#275fe5", present=False)
+    draw(teacher, (420, 220), (560, 220))
+    pixel(teacher, (560, 220), "#275fe5")
+
+    ops = queued_ops(teacher, undo_board, 4)
+    assert [op["kind"] for op in ops] == ["put", "put", "undo", "put"], ops
+    assert ops[0]["expected"] is None
+    assert ops[1]["expected"] == ops[0]["id"]
+    assert ops[3]["expected"] == ops[2]["id"]
+    expected_obj = ops[0]["object"]
+    expected_val = ops[3]["value"]
+
+    teacher_context.set_offline(False)
+    saved(teacher)
+    verify(guest, undo_board, lambda data: len(data["objects"]) == 1
+           and data["objects"][0]["id"] == expected_obj
+           and data["objects"][0]["value"] == expected_val)
+    pixel(guest, (560, 220), "#275fe5")
+    teacher.reload()
+    saved(teacher)
+    assert state(teacher, undo_board)["objects"][0]["value"] == expected_val
+    pixel(teacher, (560, 220), "#275fe5")
+
+    # Scenario 2: offline redo followed by a batch edit.
+    redo_board = open_temp_board("Офлайн-повтор")
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    draw(teacher, (360, 200), (460, 200))
+    draw(teacher, (360, 260), (460, 260))
+    saved(teacher)
+    teacher.get_by_role("button", name="Выбор", exact=True).click()
+    draw(teacher, (320, 170), (500, 300))
+    draw(teacher, (410, 200), (410, 320))
+    saved(teacher)
+    teacher.get_by_role("button", name="Отмена", exact=True).click()
+    saved(teacher)
+    pixel(teacher, (410, 200), "#275fe5")
+    pixel(teacher, (410, 260), "#275fe5")
+
+    teacher_context.set_offline(True)
+    expect(teacher.locator("#status")).to_have_text("Нет связи")
+    teacher.locator("#redo").click()
+    pixel(teacher, (410, 320), "#275fe5")
+    pixel(teacher, (410, 380), "#275fe5")
+    draw(teacher, (320, 290), (500, 420))
+    teacher.get_by_role("button", name="Красный", exact=True).click()
+    pixel(teacher, (410, 320), "#c53947")
+    pixel(teacher, (410, 380), "#c53947")
+
+    redo_ops = queued_ops(teacher, redo_board, 2)
+    assert [op["kind"] for op in redo_ops] == ["redo", "batch"], redo_ops
+    assert len(redo_ops[1]["ops"]) == 2
+    assert all(sub["expected"] == redo_ops[0]["id"] for sub in redo_ops[1]["ops"])
+    expected_batch = {sub["object"]: sub["value"] for sub in redo_ops[1]["ops"]}
+
+    teacher_context.set_offline(False)
+    saved(teacher)
+    verify(guest, redo_board, lambda data: {item["id"]: item["value"] for item in data["objects"]} == expected_batch)
+    pixel(guest, (410, 320), "#c53947")
+    pixel(guest, (410, 380), "#c53947")
+    teacher.reload()
+    saved(teacher)
+    assert {item["id"]: item["value"] for item in state(teacher, redo_board)["objects"]} == expected_batch
+    pixel(teacher, (410, 320), "#c53947")
+    pixel(teacher, (410, 380), "#c53947")
+
+    assert not errors, errors
+    teacher_context.close()
+    guest_context.close()
+
+
 def check_navigation_gestures(browser, url):
     context = browser.new_context(viewport={"width": 1200, "height": 780}, has_touch=True)
     page = context.new_page()
@@ -496,7 +643,8 @@ def main():
         pixel(guest, (500, 560), "#275fe5")
         assert not errors, errors
         check_navigation_gestures(browser, url)
-        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, link rotation")
+        check_offline_undo_redo_follow_up(browser, url)
+        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, link rotation")
         browser.close()
 
 
