@@ -1,4 +1,5 @@
 import { uid } from "./canvas.js";
+import { renderPdf } from "./pdf-preview.js";
 
 const el = id => document.getElementById(id);
 const MAX_SIZE = 10 * 1024 * 1024;
@@ -18,30 +19,75 @@ function button(text, action) {
   return item;
 }
 
-function upload(url, file, attempt, progress) {
+function upload(url, body, headers, progress) {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open("POST", url);
     request.responseType = "json";
     request.timeout = 90000;
-    request.setRequestHeader("X-Desk-File-Name", encodeURIComponent(file.name));
-    if (attempt) request.setRequestHeader("X-Desk-Attempt", attempt);
+    for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
     request.upload.onprogress = event => {
       if (event.lengthComputable) progress(Math.round(event.loaded * 100 / event.total));
     };
     request.onload = () => {
       if (request.status >= 200 && request.status < 300) resolve(request.response);
-      else reject(new Error(request.response?.error || "Не удалось загрузить файл."));
+      else reject(Object.assign(new Error(request.response?.error || "Не удалось загрузить файл."),
+        { status: request.status }));
     };
     request.onerror = request.ontimeout = () => reject(new Error("Связь прервалась. Повторите загрузку."));
-    request.send(file);
+    request.send(body);
   });
+}
+
+export function saveHomeworkWithFile(board, data, file, attachment, client, progress) {
+  const encoder = new TextEncoder();
+  const metadata = encoder.encode(JSON.stringify({ ...data, attachment, filename: file.name }));
+  const prefix = new DataView(new ArrayBuffer(4));
+  prefix.setUint32(0, metadata.length);
+  const body = new Blob([prefix.buffer, metadata, file], { type: "application/vnd.online-desk.homework-file" });
+  return upload("/api/boards/" + board + "/homework-with-file", body, { "X-Desk-Client": client }, progress);
+}
+
+function previewPdf(file, url) {
+  const dialog = el("homework-pdf-dialog");
+  if (dialog.open) return;
+  const controller = new AbortController();
+  const viewport = el("homework-pdf-viewport");
+  const canvas = node("canvas");
+  canvas.hidden = true;
+  canvas.setAttribute("aria-label", "Страница PDF");
+  viewport.replaceChildren(canvas);
+
+  el("homework-pdf-title").textContent = file.name;
+  el("homework-pdf-download").href = url;
+  const message = el("homework-pdf-message");
+  const counter = el("homework-pdf-page");
+  message.textContent = "Открываем PDF…";
+  counter.textContent = "";
+  const previous = el("homework-pdf-previous");
+  const next = el("homework-pdf-next");
+  previous.disabled = next.disabled = true;
+  dialog.onclose = () => {
+    controller.abort();
+    viewport.replaceChildren();
+  };
+  dialog.showModal();
+
+  void renderPdf(url, { canvas, message, counter, previous, next, viewport, signal: controller.signal })
+    .catch(error => {
+      if (controller.signal.aborted) return;
+      message.textContent = error.name === "PasswordException"
+        ? "Этот PDF защищён паролем. Скачайте файл, чтобы открыть его."
+        : "Не удалось открыть PDF. Попробуйте снова или скачайте файл.";
+    });
 }
 
 export function setupHomeworkFiles(api) {
   const dialog = el("homework-files-dialog");
   const picker = el("homework-file-picker");
   const drop = el("homework-file-drop");
+  const photoPicker = el("homework-photo-picker");
+  const addPhoto = el("homework-add-photo");
   const status = el("homework-file-status");
   const error = el("homework-file-error");
   const close = el("homework-files-close");
@@ -79,9 +125,17 @@ export function setupHomeworkFiles(api) {
   function fileRows(files, container, editable) {
     const rows = files.map(file => {
       const row = node("li");
-      const link = node("a", file.name);
-      link.href = path + "/" + file.id;
-      row.append(link, node("small", Math.ceil(file.size / 1024) + " КБ"));
+      const url = path + "/" + file.id;
+      const download = node("a", "Скачать");
+      download.href = url;
+      download.setAttribute("aria-label", "Скачать " + file.name);
+      row.append(node("span", file.name), node("small", Math.ceil(file.size / 1024) + " КБ"));
+      if (file.mime === "application/pdf") {
+        const open = button("Открыть PDF", () => previewPdf(file, url));
+        open.setAttribute("aria-label", "Открыть PDF " + file.name);
+        row.append(open);
+      }
+      row.append(download);
       if (editable) {
         const remove = button("Убрать", () => run(async () => {
           await api(path + "/" + file.id + "?remove", {});
@@ -96,6 +150,32 @@ export function setupHomeworkFiles(api) {
     container.replaceChildren(...rows);
   }
 
+  function photoPdfButton(attempt) {
+    if (!attempt?.files.some(file => file.mime === "image/jpeg" || file.mime === "image/png")) return null;
+    return button("Скачать фото одним PDF", () => run(async () => {
+      status.textContent = "Собираем PDF…";
+      try {
+        const response = await fetch(path + "/" + attempt.id + "?photos-pdf", {
+          cache: "no-store", signal: AbortSignal.timeout(45_000),
+        }).catch(() => { throw new Error("Не удалось получить PDF. Повторите скачивание."); });
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+          throw new Error(data.error || "Не удалось собрать PDF.");
+        }
+        const url = URL.createObjectURL(await response.blob());
+        const link = node("a");
+        link.href = url;
+        link.download = "Решение-" + attempt.id.slice(0, 8) + ".pdf";
+        dialog.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      } finally {
+        status.textContent = "";
+      }
+    }));
+  }
+
   function render() {
     const active = state.attempts.find(attempt => attempt.status === "submitted");
     const savedDraft = state.attempts.find(attempt => attempt.status === "draft");
@@ -105,9 +185,12 @@ export function setupHomeworkFiles(api) {
     const files = student ? savedDraft?.files || [] : state.files;
     fileRows(state.files, el("homework-materials"), !student && canUpload);
     fileRows(files, el("homework-response-files"), canAnswer);
+    const draftPdf = photoPdfButton(savedDraft);
+    el("homework-response-export").replaceChildren(...(draftPdf ? [draftPdf] : []));
     el("homework-student-draft").hidden = send.hidden = !canAnswer;
     drop.hidden = !canUpload || files.length >= MAX_FILES;
-    el("homework-upload-label").textContent = student ? "Прикрепить ответ" : "Прикрепить материалы";
+    addPhoto.hidden = !canAnswer || files.length >= MAX_FILES;
+    el("homework-upload-label").textContent = student ? "Прикрепить файлы к ответу" : "Прикрепить материалы";
     const history = state.attempts.filter(item => item.status !== "draft");
     el("homework-attempt-history").hidden = !history.length;
     el("homework-attempts").replaceChildren(...history.map(item => {
@@ -119,6 +202,8 @@ export function setupHomeworkFiles(api) {
       article.append(heading);
       if (item.comment) article.append(node("p", item.comment));
       if (item.files.length) article.append(list);
+      const pdf = photoPdfButton(item);
+      if (pdf) article.append(pdf);
       if (item.review) article.append(node("p", "Комментарий преподавателя — " + item.review));
       return article;
     }));
@@ -157,7 +242,9 @@ export function setupHomeworkFiles(api) {
           const key = [file.name, file.lastModified, file.size].join("\n");
           const id = failedUploads.get(key) || uid();
           failedUploads.set(key, id);
-          await upload(path + "/" + id + "?upload", file, student ? draft : null,
+          const headers = { "X-Desk-File-Name": encodeURIComponent(file.name) };
+          if (student) headers["X-Desk-Attempt"] = draft;
+          await upload(path + "/" + id + "?upload", file, headers,
             percent => { status.textContent = file.name + " · " + percent + "%"; });
           failedUploads.delete(key);
           changed = true;
@@ -172,6 +259,11 @@ export function setupHomeworkFiles(api) {
   picker.onchange = () => {
     addFiles(picker.files);
     picker.value = "";
+  };
+  addPhoto.onclick = () => photoPicker.click();
+  photoPicker.onchange = () => {
+    addFiles(photoPicker.files);
+    photoPicker.value = "";
   };
   drop.ondragover = event => event.preventDefault();
   drop.ondrop = event => { event.preventDefault(); addFiles(event.dataTransfer.files); };
@@ -206,6 +298,7 @@ export function setupHomeworkFiles(api) {
     failedUploads = new Map();
     title.textContent = task.title || "Домашнее задание";
     el("homework-file-instructions").textContent = task.text;
+    el("homework-file-instructions").hidden = !task.text;
     comment.value = reviewText.value = revisedDue.value = "";
     status.textContent = "Загрузка…";
     setError("");

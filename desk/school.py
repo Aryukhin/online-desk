@@ -57,6 +57,25 @@ class School:
             role, task, attachment = file_route.groups()
             if is_uuid(task) and (attachment is None or is_uuid(attachment)):
                 return self.files.route(request, method, role == "students", task, attachment)
+        deletion = re.fullmatch(r"/api/students/homework/([^/]+)/delete", path)
+        if method == "POST" and deletion and is_uuid(deletion[1]):
+            self.app.body(request)
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.app.teacher(db, request)
+                db.execute("DELETE FROM homework WHERE id=?", (deletion[1],))
+            return self.app.json({})
+        homework_boards = re.fullmatch(r"/api/students/([^/]+)/homework-boards", path)
+        if method == "GET" and homework_boards and is_uuid(homework_boards[1]):
+            with self.store.connect() as db:
+                self.app.teacher(db, request)
+                rows = db.execute(
+                    """SELECT b.id,b.title FROM board_students a
+                       JOIN students s ON s.id=a.student JOIN boards b ON b.id=a.board
+                       WHERE a.student=? AND s.archived=0 ORDER BY b.updated DESC,b.id""",
+                    (homework_boards[1],),
+                )
+                return self.app.json({"boards": [dict(row) for row in rows]})
         archive = re.fullmatch(r"/api/students/([^/]+)/archive", path)
         if archive and is_uuid(archive[1]) and method == "POST":
             return self.archive(request, archive[1])
@@ -309,10 +328,7 @@ class School:
                 (action == "homework" and actor.startswith("student:")))
             if not teacher and not can_read:
                 raise ApiError(403, "Это действие доступно преподавателю.")
-            assigned = db.execute(
-                """SELECT s.id,s.name,s.archived FROM board_students a JOIN students s ON s.id=a.student WHERE a.board=?""",
-                (board["root"],),
-            ).fetchone()
+            assigned = self.assigned_student(db, board["root"])
             if action == "lessons":
                 response = self.lessons(db, board, method, data)
             elif action == "assignment":
@@ -327,6 +343,13 @@ class School:
             for member in family:
                 self.app.evict_students(member, evict[0])
         return response
+
+    @staticmethod
+    def assigned_student(db, root):
+        return db.execute(
+            """SELECT s.id,s.name,s.archived FROM board_students a JOIN students s ON s.id=a.student WHERE a.board=?""",
+            (root,),
+        ).fetchone()
 
     def lessons(self, db, board, method, data):
         root = board["root"]
@@ -391,7 +414,7 @@ class School:
         )
         return self.app.json({"text": text, "revision": revision})
 
-    def homework(self, db, board, assigned, teacher, method, data):
+    def homework(self, db, board, assigned, teacher, method, data, material=None):
         root, current = board["root"], board["id"]
         lesson = current if db.execute("SELECT 1 FROM lessons WHERE id=?", (current,)).fetchone() else None
         scope = "board=? AND student=? AND (lesson IS ? OR (lesson IS NULL AND board=?))"
@@ -401,6 +424,8 @@ class School:
             if assigned:
                 rows = db.execute(
                     f"""SELECT id,text,due,reminder,completed,
+                        (SELECT name FROM homework_files f WHERE f.homework=homework.id AND f.attempt IS NULL
+                         ORDER BY f.rowid LIMIT 1) AS material_name,
                         (SELECT status FROM homework_attempts t WHERE t.homework=homework.id AND t.status!='draft'
                          ORDER BY t.submitted DESC,t.rowid DESC LIMIT 1) AS submission_status
                         FROM homework WHERE {scope} ORDER BY due DESC,id""",
@@ -416,7 +441,7 @@ class School:
         if not assigned:
             raise ApiError(409, "Сначала назначьте ученика на доску.")
         require(data.get("student") == assigned["id"], "Ученик на доске изменился. Откройте домашнее задание снова.")
-        text, due, task = data.get("text"), data.get("due"), data.get("id")
+        text, due, task = data.get("text", ""), data.get("due"), data.get("id")
         action = data.get("action")
         if action in ("delete", "complete", "reopen"):
             require(is_uuid(task))
@@ -431,22 +456,29 @@ class School:
             if result.rowcount == 0:
                 raise ApiError(404, "Домашнее задание не найдено.")
             return self.app.json({"id": task})
-        require(text_field(text, 4000), "Укажите задание длиной до 4000 символов.")
+        require(text_field(text, 4000, allow_empty=True), "Описание может содержать до 4000 символов.")
+        text = text.strip()
         require(type(due) is int and int(time.time()) < due <= 253402300799, "Укажите будущий срок сдачи.")
         create = data.get("create", task is None)
         require(type(create) is bool and (task is None or is_uuid(task)))
+        has_material = not text and task is not None and db.execute(
+            """SELECT 1 FROM homework_files f JOIN homework h ON h.id=f.homework
+               WHERE h.id=? AND h.board=? AND h.student=? AND f.attempt IS NULL""",
+            (task, root, assigned["id"]),
+        ).fetchone()
+        require(text or material is not None or has_material, "Добавьте описание или прикрепите файл.")
         if create:
             if assigned["archived"]:
                 raise ApiError(409, "Аккаунт ученика удалён. Выберите действующего ученика.")
             task = task or str(uuid.uuid4())
             inserted = db.execute(
                 "INSERT INTO homework (id,board,student,text,due,lesson) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-                (task, root, assigned["id"], text.strip(), due, lesson),
+                (task, root, assigned["id"], text, due, lesson),
             )
             if inserted.rowcount == 0:
                 same = db.execute(
                     f"SELECT 1 FROM homework WHERE id=? AND {scope} AND text=? AND due=?",
-                    (task, *params, text.strip(), due),
+                    (task, *params, text, due),
                 ).fetchone()
                 if not same:
                     raise ApiError(409, "Задание уже сохранено. Откройте список заданий снова.")
@@ -458,10 +490,14 @@ class School:
                        reminder=CASE WHEN due!=? THEN 'pending' ELSE reminder END,
                        claim_at=CASE WHEN due!=? THEN NULL ELSE claim_at END
                    WHERE id=? AND {scope}""",
-                (text.strip(), due, due, due, task, *params),
+                (text, due, due, due, task, *params),
             )
             if update.rowcount == 0:
                 raise ApiError(404, "Домашнее задание не найдено.")
+        if material is not None:
+            attachment, uploaded = material
+            row = db.execute("SELECT id,completed FROM homework WHERE id=?", (task,)).fetchone()
+            self.files.attach(db, row, attachment, None, uploaded)
         return self.app.json({"id": task})
 
     def notifications(self, request):

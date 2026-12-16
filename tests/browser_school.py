@@ -1,8 +1,11 @@
 import os
 import tempfile
+from base64 import b64encode
 from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 
+from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
 from tests.asgi_server import serve
@@ -10,6 +13,19 @@ from tests.test_desk import PASSWORD
 
 
 STUDENT_PASSWORD = "Passw0rd"
+
+
+def homework_photo(size, image_format, *, orientation=None):
+    data = BytesIO()
+    with Image.new("RGB", size, "white") as image:
+        options = {}
+        if orientation is not None:
+            exif = image.getexif()
+            exif[274] = orientation
+            options["exif"] = exif
+        image.save(data, image_format, **options)
+    return data.getvalue()
+
 
 
 def main():
@@ -114,6 +130,25 @@ def main():
         teacher.locator("#homework-files-close").click()
         teacher.get_by_role("button", name="Закрыть", exact=True).click()
 
+        homework_board = teacher.url
+        teacher.goto(url + "/teacher?section=homework")
+        teacher.get_by_role("button", name="Новое задание").click()
+        expect(teacher.locator("#homework-target-student option:checked")).to_have_text("Анна (anna)")
+        expect(teacher.locator("#homework-target-board option:checked")).to_have_text("Прошлый урок")
+        teacher.get_by_label("Срок сдачи по местному времени").fill(
+            (datetime.now() + timedelta(hours=20)).strftime("%Y-%m-%dT%H:%M"))
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+        expect(teacher.locator("#homework-error")).to_have_text("Добавьте описание или прикрепите файл.")
+        teacher.locator("#homework-initial-file").set_input_files({
+            "name": "Многостраничное задание.pdf", "mimeType": "application/pdf",
+            "buffer": (Path(__file__).resolve().parents[1] / "desk/learning/plan.pdf").read_bytes(),
+        })
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+        expect(teacher.locator("#teacher-homework-list")).to_contain_text("Многостраничное задание.pdf")
+        expect(teacher.locator("#teacher-homework-status")).to_have_text("Задание сохранено.")
+        expect(teacher.locator("#homework-dialog")).to_be_hidden()
+        expect(teacher).to_have_url(url + "/teacher?section=homework")
+
         student.goto(enrollment.split("#")[0])
         expect(student.locator("#entrance-title")).to_have_text("Ссылка неполная")
         student.goto(enrollment)
@@ -135,17 +170,95 @@ def main():
         expect(student.get_by_label("Пароль преподавателя")).to_be_hidden()
         assert student.evaluate("document.documentElement.scrollWidth <= innerWidth")
         expect(student.locator("#portal-homework")).to_contain_text("Упражнение 7")
-        student.locator("#portal-homework").get_by_role("button", name="Открыть задание").click()
+        student.locator("#portal-homework article").filter(has_text="Упражнение 7").get_by_role(
+            "button", name="Открыть задание",
+        ).click()
         expect(student.locator("#homework-materials")).to_contain_text("Условия.pdf")
         expect(student.locator("#homework-file-picker")).to_be_visible()
         student.locator("#homework-file-picker").set_input_files({
             "name": "Решение.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.5\n%%EOF\n",
         })
         expect(student.locator("#homework-response-files")).to_contain_text("Решение.pdf")
+        image = homework_photo((64, 180), "PNG")
+        rotated = homework_photo((80, 160), "JPEG", orientation=6)
+        with student.expect_file_chooser() as photo:
+            student.get_by_role("button", name="Добавить фото").tap()
+        photo.value.set_files([
+            {"name": "Фото решения.png", "mimeType": "image/png", "buffer": image},
+            {"name": "Вторая страница.jpg", "mimeType": "image/jpeg", "buffer": rotated},
+        ])
+        expect(student.locator("#homework-response-files")).to_contain_text("Фото решения.png")
+        expect(student.locator("#homework-response-files")).to_contain_text("Вторая страница.jpg")
+        expect(student.locator("#homework-response-export").get_by_role(
+            "button", name="Скачать фото одним PDF",
+        )).to_be_visible()
         student.get_by_role("button", name="Сдать работу").click()
         expect(student.locator("#homework-attempts")).to_contain_text("На проверке")
         student.locator("#homework-files-close").click()
         expect(student.locator("#portal-homework")).to_contain_text("На проверке")
+        pdf_name = "Многостраничное задание.pdf"
+        student.get_by_role("link", name="Домашние задания", exact=True).click()
+        pdf_row = student.locator("#portal-homework article").filter(has_text=pdf_name)
+        pdf_row.get_by_role("button", name="Открыть задание").click()
+        student.get_by_role("button", name="Открыть PDF " + pdf_name).click()
+        expect(student.locator("#homework-pdf-page")).to_have_text("Страница 1 из 7", timeout=15000)
+        expect(student.locator("#homework-pdf-viewport canvas")).to_be_visible()
+        student.get_by_role("button", name="Следующая страница").click()
+        expect(student.locator("#homework-pdf-page")).to_have_text("Страница 2 из 7")
+        student.get_by_role("button", name="Предыдущая страница").click()
+        expect(student.locator("#homework-pdf-page")).to_have_text("Страница 1 из 7")
+        with student.expect_download() as download:
+            student.locator("#homework-pdf-download").click()
+        assert download.value.suggested_filename == pdf_name
+        student.get_by_role("button", name="К заданию").click()
+        expect(student.locator("#homework-files-dialog")).to_be_visible()
+        student.locator("#homework-files-close").click()
+        teacher.goto(url + "/teacher?section=homework")
+        reviewed = teacher.locator("#teacher-homework-list article").filter(has_text="Упражнение 7")
+        reviewed.get_by_role("button", name="Открыть задание").click()
+        expect(teacher.locator("#homework-attempts")).to_contain_text("Фото решения.png")
+        expect(teacher.locator("#homework-attempts")).to_contain_text("Вторая страница.jpg")
+        with teacher.expect_download() as pdf_download:
+            teacher.locator("#homework-attempts").get_by_role("button", name="Скачать фото одним PDF").click()
+        assert pdf_download.value.suggested_filename.endswith(".pdf")
+        pdf_contents = b64encode(pdf_download.value.path().read_bytes()).decode()
+        pages = teacher.evaluate("""async (encoded) => {
+            const library = await import("/pdfjs-6.5.438/pdf.min.mjs");
+            library.GlobalWorkerOptions.workerSrc = "/pdfjs-6.5.438/pdf.worker.min.mjs";
+            const data = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+            const task = library.getDocument({ data, useWasm: false });
+            try {
+                const pdf = await task.promise;
+                const layout = [];
+                for (let number = 1; number <= pdf.numPages; number++) {
+                    const page = await pdf.getPage(number);
+                    const {width, height} = page.getViewport({scale: 1});
+                    layout.push(width > height ? "landscape" : "portrait");
+                    page.cleanup();
+                }
+                return layout;
+            } finally {
+                await task.destroy();
+            }
+        }""", pdf_contents)
+        assert pages == ["portrait", "landscape"], pages
+        with teacher.expect_download() as photo_download:
+            teacher.get_by_role("link", name="Скачать Фото решения.png", exact=True).click()
+        assert photo_download.value.path().read_bytes() == image
+        teacher.locator("#homework-files-close").click()
+        row = teacher.locator("#teacher-homework-list article").filter(has_text=pdf_name)
+        teacher.once("dialog", lambda dialog: dialog.dismiss())
+        row.get_by_role("button", name="Удалить").click()
+        expect(row).to_be_visible()
+        teacher.once("dialog", lambda dialog: dialog.accept())
+        row.get_by_role("button", name="Удалить").click()
+        expect(row).to_have_count(0)
+        student.reload()
+        expect(student.locator("#portal-homework")).to_contain_text("Упражнение 7")
+        expect(pdf_row).to_have_count(0)
+        teacher.goto(homework_board)
+        expect(teacher.locator("#status")).to_have_text("Сохранено")
+
         expect(student.locator("#student-profile")).to_be_hidden()
         student.get_by_role("link", name="План", exact=True).tap()
         expect(student.locator(".plan-topic")).to_be_visible()
@@ -161,7 +274,7 @@ def main():
         expect(student.locator("#topic-save")).to_be_hidden()
         student.locator("#topic-close").tap()
         student.get_by_role("link", name="Домашние задания", exact=True).click()
-        student.get_by_label("Тема или текст").fill("упражнение")
+        student.get_by_label("Тема, описание или файл").fill("упражнение")
         student.get_by_role("button", name="Применить").click()
         expect(student.locator("#portal-homework")).to_contain_text("Упражнение 7")
         student.get_by_role("link", name="Профиль").click()
@@ -224,12 +337,15 @@ def main():
         teacher.get_by_label("Тема нового занятия").fill("Линейные уравнения")
         teacher.get_by_role("button", name="Создать занятие").click()
         expect(teacher.locator("#board-title")).to_have_text("Линейные уравнения")
-        teacher.get_by_role("button", name="Домашнее задание", exact=True).click()
+        lesson_id = teacher.url.split("?")[0].rsplit("/",1)[-1]
+        teacher.goto(url + "/teacher?section=homework")
         teacher.get_by_role("button", name="Новое задание").click()
+        expect(teacher.locator("#homework-target-lesson")).to_be_enabled()
+        teacher.locator("#homework-target-lesson").select_option(lesson_id)
         teacher.get_by_label("Что сделать").fill("Решить уравнение")
         teacher.get_by_label("Срок сдачи по местному времени").fill(due)
         teacher.get_by_role("button", name="Сохранить задание").click()
-        expect(teacher.locator("#homework-list")).to_contain_text("Решить уравнение")
+        expect(teacher.locator("#teacher-homework-list")).to_contain_text("Решить уравнение")
         student.reload()
         student.locator("#portal-homework").get_by_role("link", name="Линейные уравнения").click()
         expect(student.locator("#board-title")).to_have_text("Линейные уравнения")

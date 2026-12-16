@@ -42,8 +42,13 @@
       </div>
     </section>
     <section id="teacher-homework" class="library" hidden>
-      <header class="library-header"><h1 id="teacher-list-title">Домашние задания</h1></header>
+      <header class="library-header">
+        <h1 id="teacher-list-title">Домашние задания</h1>
+        <button id="teacher-homework-new" class="primary" type="button">Новое задание</button>
+      </header>
       <div id="teacher-homework-filters"></div>
+      <p id="teacher-homework-status" role="status" hidden></p>
+      <p id="teacher-homework-error" class="error" role="alert" hidden></p>
       <div id="teacher-homework-list" class="school-list"></div>
     </section>
     <section id="teacher-profile" class="library" hidden>
@@ -438,8 +443,20 @@
       <div id="homework-list" class="school-list"></div>
       <button id="homework-new" type="button" hidden>Новое задание</button>
       <form id="homework-form" class="school-form" hidden>
-        <label for="homework-text">Что сделать</label>
-        <textarea id="homework-text" rows="4" maxlength="4000" required></textarea>
+        <fieldset id="homework-targets" class="homework-targets school-form" aria-label="Кому назначить" hidden disabled>
+          <label for="homework-target-student">Ученик</label>
+          <select id="homework-target-student" required></select>
+          <label for="homework-target-board">Доска</label>
+          <select id="homework-target-board" required></select>
+          <label for="homework-target-lesson">Занятие (необязательно)</label>
+          <select id="homework-target-lesson"></select>
+          <p id="homework-target-status" role="status" hidden></p>
+        </fieldset>
+        <label for="homework-text">Что сделать (необязательно при наличии файла)</label>
+        <textarea id="homework-text" rows="4" maxlength="4000"></textarea>
+        <label for="homework-initial-file">Файл с заданием</label>
+        <input id="homework-initial-file" type="file" accept=".pdf,.docx,.jpg,.jpeg,.png">
+        <p id="homework-initial-status" role="status"></p>
         <label for="homework-due">Срок сдачи по местному времени</label>
         <input id="homework-due" type="datetime-local" required>
         <div class="dialog-actions">
@@ -461,6 +478,10 @@
     <section id="homework-student-draft" class="school-form" hidden>
       <h3>Мой ответ</h3>
       <ul id="homework-response-files" class="homework-files"></ul>
+      <div id="homework-response-export"></div>
+      <button id="homework-add-photo" type="button">Добавить фото</button>
+      <input id="homework-photo-picker" type="file" multiple accept="image/jpeg,image/png,.jpg,.jpeg,.png"
+             aria-label="Фото решения" hidden>
       <label for="homework-answer">Комментарий к работе</label>
       <textarea id="homework-answer" rows="3" maxlength="4000"></textarea>
     </section>
@@ -489,6 +510,22 @@
       <button type="button" id="homework-files-close">Закрыть</button>
       <button type="button" id="homework-send" class="primary" hidden>Сдать работу</button>
     </div>
+  </dialog>
+  <dialog id="homework-pdf-dialog" aria-labelledby="homework-pdf-title">
+    <header class="pdf-toolbar">
+      <h2 id="homework-pdf-title"></h2>
+      <div class="pdf-actions">
+        <a id="homework-pdf-download" class="cabinet-link">Скачать</a>
+        <button type="button" data-close="homework-pdf-dialog">К заданию</button>
+      </div>
+    </header>
+    <div class="pdf-pages" role="group" aria-label="Страницы PDF">
+      <button type="button" id="homework-pdf-previous" aria-label="Предыдущая страница">←</button>
+      <span id="homework-pdf-page" role="status"></span>
+      <button type="button" id="homework-pdf-next" aria-label="Следующая страница">→</button>
+    </div>
+    <p id="homework-pdf-message" role="status"></p>
+    <div id="homework-pdf-viewport" class="pdf-viewport"></div>
   </dialog>
   <dialog id="profile-dialog" aria-labelledby="profile-title">
     <h2 id="profile-title">Карточка ученика</h2>

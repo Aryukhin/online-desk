@@ -28,6 +28,8 @@ HOMEWORK = """
     SELECT h.id,h.board,h.student,h.text,h.due,h.completed,h.lesson,l.day,s.name AS student_name,
            a.student IS NOT NULL AS assigned, s.archived,
            COALESCE(lb.title,b.title) AS title,
+           (SELECT name FROM homework_files f WHERE f.homework=h.id AND f.attempt IS NULL
+            ORDER BY f.rowid LIMIT 1) AS material_name,
            (SELECT status FROM homework_attempts t WHERE t.homework=h.id AND t.status!='draft'
             ORDER BY t.submitted DESC,t.rowid DESC LIMIT 1) AS submission_status
     FROM homework h LEFT JOIN board_students a ON a.board=h.board AND a.student=h.student
@@ -98,7 +100,7 @@ def cabinet_data(db, query, student):
     sources = {
         "boards": (BOARDS, "updated DESC,id", "title||' '||COALESCE(student_name,'')"),
         "lessons": (LESSONS, "day DESC,updated DESC,id", "title||' '||day||' '||board_title"),
-        "homework": (HOMEWORK, "completed,due,id", "title||' '||text||' '||student_name"),
+        "homework": (HOMEWORK, "completed,due,id", "title||' '||text||' '||student_name||' '||COALESCE(material_name,'')"),
         "students": (STUDENTS, "search_key(name),id", "name||' '||username"),
     }
     source, order, search = sources[section]

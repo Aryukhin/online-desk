@@ -1,23 +1,34 @@
 """Private homework attachments and submission attempts."""
 import hashlib
+import json
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from errno import ENOSPC
-from pathlib import PurePath
+from pathlib import Path, PurePath
+from typing import BinaryIO
 from urllib.parse import quote, unquote
 from zipfile import BadZipFile, ZipFile
+
+from PIL import Image, ImageOps
 
 from .protocol import ApiError, is_uuid, require, text_field
 
 CHUNK = 64 * 1024
 MAX_FILE = 10 * 1024 * 1024
 MAX_FILES = 5
+ASSIGNMENT_CONTENT_TYPE = "application/vnd.online-desk.homework-file"
+MAX_METADATA = 32 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
 DISK_RESERVE = 128 * 1024 * 1024
 DRAFT_AGE = 7 * 86400
+PHOTO_MIMES = {"image/jpeg": "JPEG", "image/png": "PNG"}
+PDF_PHOTO_EDGE = 2600
+MAX_PDF_PIXELS = {"JPEG": 64_000_000, "PNG": 25_000_000}
 MIMES = {
     ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -57,16 +68,53 @@ def file_type(name, stream, size):
     raise ApiError(415, "Содержимое файла не соответствует формату PDF, PNG, JPEG или DOCX.")
 
 
+def append_photo_to_pdf(photo, mime, target, *, append):
+    image_format = PHOTO_MIMES[mime]
+    with Image.open(photo, formats=[image_format]) as image:
+        width, height = image.size
+        if width * height > MAX_PDF_PIXELS[image_format]:
+            raise ApiError(413, "Разрешение фото слишком велико для PDF.")
+        if image_format == "JPEG":
+            scale = min(1, PDF_PHOTO_EDGE / max(width, height))
+            image.draft("RGB", (max(1, round(width * scale)), max(1, round(height * scale))))
+        image.thumbnail((PDF_PHOTO_EDGE, PDF_PHOTO_EDGE), Image.Resampling.LANCZOS)
+        ImageOps.exif_transpose(image, in_place=True)
+
+        if "A" in image.getbands() or "transparency" in image.info:
+            with image.convert("RGBA") as rgba, rgba.getchannel("A") as opacity:
+                page = Image.new("RGB", image.size, "white")
+                page.paste(rgba, mask=opacity)
+        else:
+            page = image.convert("RGB")
+        with page:
+            page.save(target, format="PDF", append=append, resolution=160, quality=92,
+                      title="Решение домашнего задания")
+
+
+def download_headers(mime, name):
+    return [("Content-Type", mime), ("Cache-Control", "no-store"),
+            ("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name, safe=""))]
+
+
+@dataclass(frozen=True)
+class UploadedFile:
+    name: str
+    mime: str
+    size: int
+    checksum: str
+    content: BinaryIO
+
+
 class FileDownload:
-    def __init__(self, stack, blob, size):
-        self.stack, self.blob, self.size = stack, blob, size
+    def __init__(self, stack, stream, size):
+        self.stack, self.stream, self.size = stack, stream, size
 
     def __len__(self):
         return self.size
 
     def __iter__(self):
         try:
-            while chunk := self.blob.read(CHUNK):
+            while chunk := self.stream.read(CHUNK):
                 yield chunk
         finally:
             self.close()
@@ -80,6 +128,7 @@ class HomeworkFiles:
         self.school = school
         self.store = school.store
         self.app = school.app
+        self.photo_pdf_lock = threading.Lock()
 
     def task(self, db, request, teacher, task, editing=False):
         student = None
@@ -101,6 +150,8 @@ class HomeworkFiles:
     def route(self, request, method, teacher, task, attachment):
         action = request.get("QUERY_STRING", "")
         if method == "GET" and attachment:
+            if action == "photos-pdf":
+                return self.download_photos(request, teacher, task, attachment)
             return self.download(request, teacher, task, attachment)
         if method == "GET" and not attachment:
             with self.store.connect() as db:
@@ -122,9 +173,9 @@ class HomeworkFiles:
                WHERE homework=? AND (?=0 OR status!='draft') ORDER BY submitted,rowid""", (task, int(teacher)),
         )}
         materials = []
-        for item in db.execute("""SELECT id,name,size,attempt FROM homework_files
+        for item in db.execute("""SELECT id,name,mime,size,attempt FROM homework_files
                                   WHERE homework=? ORDER BY rowid""", (task,)):
-            meta = {key: item[key] for key in ("id", "name", "size")}
+            meta = {key: item[key] for key in ("id", "name", "mime", "size")}
             if item["attempt"] is None:
                 materials.append(meta)
             elif item["attempt"] in attempts:
@@ -146,9 +197,47 @@ class HomeworkFiles:
             if row is None:
                 raise ApiError(404, "Файл не найден.")
             blob = stack.enter_context(db.blobopen("homework_files", "data", row["rowid"], readonly=True))
-            headers = [("Content-Type", row["mime"]), ("Cache-Control", "no-store"),
-                       ("Content-Disposition", "attachment; filename*=UTF-8''" + quote(row["name"], safe=""))]
+            headers = download_headers(row["mime"], row["name"])
             return 200, headers, FileDownload(stack.pop_all(), blob, row["size"])
+
+    def download_photos(self, request, teacher, task, attempt):
+        with ExitStack() as stack:
+            with self.store.connect() as db:
+                db.execute("BEGIN")
+                self.task(db, request, teacher, task)
+                photos = db.execute(
+                    """SELECT f.rowid,f.name,f.mime FROM homework_files f
+                       JOIN homework_attempts a ON a.id=f.attempt AND a.homework=f.homework
+                       WHERE a.id=? AND a.homework=? AND (?=0 OR a.status!='draft')
+                         AND f.mime IN ('image/jpeg','image/png')
+                       ORDER BY f.rowid""",
+                    (attempt, task, int(teacher)),
+                ).fetchall()
+                if not photos:
+                    raise ApiError(404, "В этой попытке нет доступных фотографий.")
+                if not self.photo_pdf_lock.acquire(blocking=False):
+                    raise ApiError(503, "Уже готовится другой PDF. Повторите скачивание через несколько секунд.")
+                try:
+                    folder = stack.enter_context(tempfile.TemporaryDirectory(dir=self.store.path.parent))
+                    target = Path(folder) / "photos.pdf"
+                    for index, photo in enumerate(photos):
+                        with db.blobopen("homework_files", "data", photo["rowid"], readonly=True) as blob:
+                            try:
+                                append_photo_to_pdf(blob, photo["mime"], target, append=index > 0)
+                            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+                                if getattr(error, "errno", None) == ENOSPC:
+                                    raise
+                                raise ApiError(422, f"Не удалось добавить в PDF файл «{photo['name']}». "
+                                               "Скачайте оригинал или попросите переслать фото.") from None
+                except OSError as error:
+                    if error.errno == ENOSPC:
+                        raise ApiError(507, "На сервере недостаточно места для создания PDF.") from None
+                    raise
+                finally:
+                    self.photo_pdf_lock.release()
+            file = stack.enter_context(target.open("rb"))
+            headers = download_headers("application/pdf", f"Решение-{attempt[:8]}.pdf")
+            return 200, headers, FileDownload(stack.pop_all(), file, target.stat().st_size)
 
     def open_draft(self, db, task, attempt, now):
         row = db.execute("SELECT homework,status FROM homework_attempts WHERE id=?", (attempt,)).fetchone()
@@ -161,23 +250,21 @@ class HomeworkFiles:
                 raise ApiError(409, "Уже открыт черновик. Загрузите список файлов заново.")
             db.execute("INSERT INTO homework_attempts (id,homework,updated) VALUES (?,?,?)", (attempt, task, now))
 
-    def upload(self, request, teacher, task, attachment):
-        try:
-            name = unquote(request.get("HTTP_X_DESK_FILE_NAME", ""), errors="strict").strip()
-        except UnicodeError:
-            raise ApiError(400, "Имя файла содержит недопустимые символы.") from None
+    @staticmethod
+    def content_length(request):
+        length = request.get("CONTENT_LENGTH", "")
+        require(length.isascii() and length.isdecimal() and len(length) < 9, "Укажите размер файла.")
+        return int(length)
+
+    @contextmanager
+    def receive_file(self, stream, name, size):
+        if isinstance(name, str):
+            name = name.strip()
         require(text_field(name, 200) and not any(ord(ch) < 32 or ch in "/\\" for ch in name)
                 and PurePath(name).suffix.lower() in MIMES, "Выберите PDF, PNG, JPEG или DOCX.")
-        size = request.get("CONTENT_LENGTH", "")
-        require(size.isascii() and size.isdecimal() and len(size) < 9 and int(size) > 0, "Файл пуст или обрезан.")
-        size = int(size)
+        require(size > 0, "Файл пуст или обрезан.")
         if size > MAX_FILE:
             raise ApiError(413, "Файл превышает 10 МиБ.")
-        attempt = request.get("HTTP_X_DESK_ATTEMPT")
-        require((attempt is None) if teacher else is_uuid(attempt))
-        with self.store.connect() as db:
-            self.task(db, request, teacher, task, editing=True)
-
         if shutil.disk_usage(self.store.path.parent).free < DISK_RESERVE + 4 * size:
             raise ApiError(507, "На сервере недостаточно места для загрузки.")
         try:
@@ -185,7 +272,7 @@ class HomeworkFiles:
                 digest = hashlib.sha256()
                 remaining = size
                 while remaining:
-                    chunk = request["wsgi.input"].read(min(remaining, CHUNK))
+                    chunk = stream.read(min(remaining, CHUNK))
                     require(chunk, "Не удалось получить файл целиком.")
                     remaining -= len(chunk)
                     digest.update(chunk)
@@ -193,55 +280,105 @@ class HomeworkFiles:
                 content.seek(0)
                 mime = file_type(name, content, size)
                 content.seek(0)
-                return self.save_file(request, teacher, task, attachment, attempt, name, mime, size,
-                                      digest.hexdigest(), content)
+                yield UploadedFile(name, mime, size, digest.hexdigest(), content)
         except (OSError, sqlite3.OperationalError) as error:
             if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL or getattr(error, "errno", None) == ENOSPC:
                 raise ApiError(507, "На сервере недостаточно места для загрузки.") from error
             raise
 
-    def save_file(self, request, teacher, task, attachment, attempt, name, mime, size, digest, content):
+    def upload(self, request, teacher, task, attachment):
+        try:
+            name = unquote(request.get("HTTP_X_DESK_FILE_NAME", ""), errors="strict")
+        except UnicodeError:
+            raise ApiError(400, "Имя файла содержит недопустимые символы.") from None
+        attempt = request.get("HTTP_X_DESK_ATTEMPT")
+        require(attempt is None if teacher else is_uuid(attempt))
         with self.store.connect() as db:
+            self.task(db, request, teacher, task, editing=True)
+
+        size = self.content_length(request)
+        with self.receive_file(request["wsgi.input"], name, size) as uploaded, self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = self.task(db, request, teacher, task, editing=True)
-            old = db.execute("SELECT id,homework,attempt,name,checksum,size FROM homework_files WHERE id=?",
-                             (attachment,)).fetchone()
-            if old:
-                if (old["homework"], old["attempt"], old["name"], old["checksum"]) == (task, attempt, name, digest):
-                    return self.app.json({key: old[key] for key in ("id", "name", "size")})
-                raise ApiError(409, "Идентификатор загрузки уже используется.")
-            now = int(time.time())
-            db.execute("DELETE FROM homework_attempts WHERE status='draft' AND updated<?", (now - DRAFT_AGE,))
-            if not teacher:
-                self.can_submit(db, row)
-                self.open_draft(db, task, attempt, now)
-            count = db.execute("SELECT count(*) FROM homework_files WHERE homework=? AND attempt IS ?",
-                               (task, attempt)).fetchone()[0]
-            if count >= MAX_FILES:
-                raise ApiError(409, "Прикрепите до пяти файлов.")
-            if db.execute("SELECT COALESCE(SUM(size),0) FROM homework_files").fetchone()[0] + size > MAX_TOTAL:
-                raise ApiError(507, "Исчерпано место для вложений.")
-            inserted = db.execute(
-                """INSERT INTO homework_files (id,homework,attempt,name,mime,size,checksum,data)
-                   VALUES (?,?,?,?,?,?,?,zeroblob(?))""",
-                (attachment, task, attempt, name, mime, size, digest, size),
-            )
-            with db.blobopen("homework_files", "data", inserted.lastrowid) as blob:
-                while chunk := content.read(CHUNK):
-                    blob.write(chunk)
-            return self.app.json({"id": attachment, "name": name, "size": size}, 201)
+            return self.attach(db, row, attachment, attempt, uploaded)
+
+    def save_assignment(self, request, board_id):
+        with self.store.connect() as db:
+            self.app.teacher(db, request)
+        if request.get("CONTENT_TYPE", "").split(";")[0].strip() != ASSIGNMENT_CONTENT_TYPE:
+            raise ApiError(415, "Укажите данные задания и файл.")
+        length = self.content_length(request)
+        if length > MAX_FILE + MAX_METADATA + 4:
+            raise ApiError(413, "Файл превышает 10 МиБ.")
+        stream = request["wsgi.input"]
+        require(length > 4, "Не удалось получить данные задания.")
+        # A big-endian metadata length and a JSON record precede the streamed file.
+        prefix = stream.read(4)
+        require(len(prefix) == 4)
+        metadata_length = int.from_bytes(prefix, "big")
+        require(0 < metadata_length <= MAX_METADATA and metadata_length < length - 4)
+        metadata = stream.read(metadata_length)
+        require(len(metadata) == metadata_length)
+        try:
+            data = json.loads(metadata)
+        except (ValueError, RecursionError):
+            raise ApiError(400, "Некорректные данные задания.") from None
+        require(isinstance(data, dict) and is_uuid(data.get("attachment"))
+                and is_uuid(data.get("id")) and "action" not in data)
+        with self.receive_file(stream, data.get("filename"), length - 4 - metadata_length) as uploaded:
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                board, _ = self.app.access(db, request, board_id)
+                assigned = self.school.assigned_student(db, board["root"])
+                return self.school.homework(db, board, assigned, True, "POST", data,
+                                            material=(data["attachment"], uploaded))
+
+    def attach(self, db, homework, attachment, attempt, uploaded):
+        task = homework["id"]
+        old = db.execute("SELECT id,homework,attempt,name,checksum,size FROM homework_files WHERE id=?",
+                         (attachment,)).fetchone()
+        if old:
+            if (old["homework"], old["attempt"], old["name"], old["checksum"]) == (
+                task, attempt, uploaded.name, uploaded.checksum,
+            ):
+                return self.app.json({key: old[key] for key in ("id", "name", "size")})
+            raise ApiError(409, "Идентификатор загрузки уже используется.")
+        now = int(time.time())
+        db.execute("DELETE FROM homework_attempts WHERE status='draft' AND updated<?", (now - DRAFT_AGE,))
+        if attempt is not None:
+            self.can_submit(db, homework)
+            self.open_draft(db, task, attempt, now)
+        count = db.execute("SELECT count(*) FROM homework_files WHERE homework=? AND attempt IS ?",
+                           (task, attempt)).fetchone()[0]
+        if count >= MAX_FILES:
+            raise ApiError(409, "Прикрепите до пяти файлов.")
+        used = db.execute("SELECT COALESCE(SUM(size),0) FROM homework_files").fetchone()[0]
+        if used + uploaded.size > MAX_TOTAL:
+            raise ApiError(507, "Исчерпано место для вложений.")
+        inserted = db.execute(
+            """INSERT INTO homework_files (id,homework,attempt,name,mime,size,checksum,data)
+               VALUES (?,?,?,?,?,?,?,zeroblob(?))""",
+            (attachment, task, attempt, uploaded.name, uploaded.mime, uploaded.size, uploaded.checksum, uploaded.size),
+        )
+        with db.blobopen("homework_files", "data", inserted.lastrowid) as blob:
+            while chunk := uploaded.content.read(CHUNK):
+                blob.write(chunk)
+        return self.app.json({"id": attachment, "name": uploaded.name, "size": uploaded.size}, 201)
 
     def remove(self, request, teacher, task, attachment):
         self.app.body(request)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self.task(db, request, teacher, task, editing=True)
-            db.execute(
+            row = self.task(db, request, teacher, task, editing=True)
+            removed = db.execute(
                 """DELETE FROM homework_files WHERE id=? AND homework=? AND (
                      (? AND attempt IS NULL) OR (NOT ? AND attempt IN (
                          SELECT id FROM homework_attempts WHERE homework=? AND status='draft'
                      )))""", (attachment, task, int(teacher), int(teacher), task),
             )
+            if teacher and removed.rowcount and not row["text"].strip():
+                require(db.execute("SELECT 1 FROM homework_files WHERE homework=? AND attempt IS NULL", (task,)).fetchone(),
+                        "Сначала добавьте описание или прикрепите другой файл.")
         return self.app.json({})
 
     @staticmethod

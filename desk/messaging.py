@@ -104,7 +104,8 @@ class Messengers:
         chat = row["telegram_chat"] if row["reminder_channel"] == "telegram" else row["whatsapp_phone"]
         date = datetime.fromtimestamp(row["due"], timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M МСК")
         board = row["lesson"] or row["board"]
-        provider.remind(chat, row["text"], date, f"{self.public_url}/student/board/{board}?lesson=1")
+        text = row["text"] or "Условия в приложенном файле"
+        provider.remind(chat, text, date, f"{self.public_url}/student/board/{board}?lesson=1")
 
 
 def poll_telegram(store, bot):

@@ -1,4 +1,4 @@
-import { setupHomeworkFiles } from "./homework-files.js";
+import { saveHomeworkWithFile, setupHomeworkFiles } from "./homework-files.js";
 import { showCourse } from "./learning.js";
 import { renderPlan } from "./plan.js";
 import { uid } from "./canvas.js";
@@ -78,7 +78,7 @@ function homeworkRow(task, options = {}) {
     if (task.day) content.append(node("small", new Date(task.day + "T12:00").toLocaleDateString("ru")));
     content.append(link);
   }
-  content.append(node("p", task.text), dateNode(task.due * 1000));
+  content.append(node("p", task.text || task.material_name || "Домашнее задание"), dateNode(task.due * 1000));
   const expired = task.due * 1000 <= Date.now();
   if (task.completed) content.append(node("small", "Завершено"));
   else if (task.submission_status === "submitted") content.append(node("small", "На проверке"));
@@ -90,7 +90,7 @@ function homeworkRow(task, options = {}) {
     content.append(node("small", "Срок прошёл"));
   }
   item.append(content);
-  if (options.edit || options.files) {
+  if (options.edit || options.files || options.remove) {
     const controls = node("div", null, "school-task-actions");
     if (options.files) controls.append(button("Открыть задание", () => options.files(task)));
     if (options.edit) controls.append(
@@ -98,8 +98,8 @@ function homeworkRow(task, options = {}) {
       ...(task.submission_status === "submitted" ? [] : [
         button(task.completed ? "Возобновить" : "Завершить", () => options.change(task, task.completed ? "reopen" : "complete")),
       ]),
-      button("Удалить", () => options.change(task, "delete")),
     );
+    if (options.remove) controls.append(button("Удалить", event => options.remove(task, event.currentTarget)));
     item.append(controls);
   }
   return item;
@@ -131,6 +131,11 @@ function lessonRow(record, teacher) {
   if (record.board_title) text.append(node("small", record.board_title));
   row.append(text);
   return row;
+}
+
+function confirmHomeworkDeletion(task) {
+  const answers = task.submission_status ? " Задание уже содержит ответы ученика. Они будут удалены вместе с ним." : "";
+  return window.confirm("Удалить домашнее задание?" + answers);
 }
 
 function upcomingRows(data, teacher, files) {
@@ -336,10 +341,25 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     el(target).replaceChildren(form, navigation);
   }
 
+  async function removeCabinetHomework(task, control) {
+    if (!confirmHomeworkDeletion(task)) return;
+    feedback("teacher-homework-error", "");
+    control.disabled = true;
+    try {
+      await api("/api/students/homework/" + task.id + "/delete", {});
+      await teacherPortal("homework");
+    } catch (error) {
+      feedback("teacher-homework-error", message(error));
+    } finally {
+      control.disabled = false;
+    }
+  }
+
   async function teacherPortal(section) {
     try {
       const data = await cabinet(true, section, filterValues());
       showTeacher(section);
+      show("teacher-homework-new", section === "homework");
       if (section === "profile") {
         showCourse(data, api);
       } else if (section === "today") {
@@ -356,8 +376,10 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
         rows("teacher-homework-list", data.items.map(item => lessonRow(item, true)), "Занятий по этим условиям нет.");
       } else if (section === "homework") {
         el("teacher-list-title").textContent = "Домашние задания";
-        listFilters("teacher-homework-filters", section, [["q", "Тема или текст"], ["person", "Ученик"], ["due", "Срок", "date"], ["status", "Статус", "select"]], data.more);
-        rows("teacher-homework-list", data.items.map(task => homeworkRow(task, { link: true, teacher: true, files: teacherFiles })), "Заданий по этим условиям нет.");
+        listFilters("teacher-homework-filters", section, [["q", "Тема, описание или файл"], ["person", "Ученик"], ["due", "Срок", "date"], ["status", "Статус", "select"]], data.more);
+        rows("teacher-homework-list", data.items.map(task => homeworkRow(task, {
+          link: true, teacher: true, files: teacherFiles, remove: removeCabinetHomework,
+        })), "Заданий по этим условиям нет.");
       }
     } catch (error) {
       showTeacherError(error);
@@ -387,7 +409,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       show("student-homework-filters", section === "homework");
       if (section === "today") recentPanel("student-recent", data.recent, false);
       if (section === "today" || section === "homework") {
-        if (section === "homework") listFilters("student-homework-filters", section, [["q", "Тема или текст"], ["status", "Статус", "select"]], data.more);
+        if (section === "homework") listFilters("student-homework-filters", section, [["q", "Тема, описание или файл"], ["status", "Статус", "select"]], data.more);
         rows("portal-homework", section === "today" ? upcomingRows(data, false, studentFiles)
           : data.items.map(task => homeworkRow(task, { link: true, files: studentFiles })), "Заданий пока нет.");
       }
@@ -637,13 +659,106 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     el("assignment-dialog").close();
   });
 
+  const homeworkStudent = el("homework-target-student");
+  const homeworkBoard = el("homework-target-board");
+  const homeworkLesson = el("homework-target-lesson");
+  const homeworkTargets = el("homework-targets");
+
+  function resetHomeworkOptions(select, placeholder) {
+    select.replaceChildren(new Option(placeholder, ""));
+    select.disabled = true;
+  }
+
+  function currentHomeworkTargets(editor, request) {
+    return homework === editor && el("homework-dialog").open && editor.targetRequest === request;
+  }
+
+  async function loadHomeworkTarget(select, request, makeOptions, emptyMessage, single = false) {
+    const editor = homework;
+    editor.targetRequest = request;
+    feedback("homework-target-status", "Загрузка…");
+    feedback("homework-error", "");
+    try {
+      const options = makeOptions(await request);
+      if (!currentHomeworkTargets(editor, request)) return;
+      select.append(...options);
+      select.disabled = options.length === 0;
+      if (single && options.length === 1) select.selectedIndex = 1;
+      feedback("homework-target-status", options.length ? "" : emptyMessage);
+    } catch (error) {
+      if (!currentHomeworkTargets(editor, request)) return;
+      feedback("homework-target-status", "");
+      feedback("homework-error", message(error));
+    } finally {
+      if (editor.targetRequest === request) editor.targetRequest = null;
+    }
+  }
+
+  async function loadHomeworkLessons() {
+    resetHomeworkOptions(homeworkLesson, "К доске целиком");
+    homework.targetRequest = null;
+    feedback("homework-target-status", "");
+    feedback("homework-error", "");
+    if (!homeworkBoard.value) return;
+
+    await loadHomeworkTarget(homeworkLesson, boardApi(homeworkBoard.value, "lessons"),
+      ({ root, lessons }) => lessons.filter(lesson => lesson.id !== root).map(lesson => {
+        const day = lesson.day ? new Date(lesson.day + "T12:00").toLocaleDateString("ru-RU") : "";
+        return new Option(day ? lesson.title + " · " + day : lesson.title, lesson.id);
+      }), "");
+  }
+
+  async function loadHomeworkBoards() {
+    const editor = homework;
+    resetHomeworkOptions(homeworkBoard, "Выберите доску");
+    resetHomeworkOptions(homeworkLesson, "К доске целиком");
+    editor.targetRequest = null;
+    feedback("homework-target-status", "");
+    feedback("homework-error", "");
+    const student = homeworkStudent.value;
+    if (!student) return;
+
+    await loadHomeworkTarget(homeworkBoard, api("/api/students/" + student + "/homework-boards"),
+      ({ boards }) => boards.map(board => new Option(board.title, board.id)),
+      "У ученика пока нет назначенной доски. Откройте «Мои доски», чтобы назначить её.", true);
+    if (homework === editor && el("homework-dialog").open && homeworkStudent.value === student
+        && homeworkBoard.value && !editor.targetRequest) await loadHomeworkLessons();
+  }
+
+  el("teacher-homework-new").onclick = async () => {
+    const editor = { cabinet: true };
+    homework = editor;
+    feedback("teacher-homework-status", "");
+    feedback("homework-error", "");
+    show("homework-list", false);
+    show("homework-assignee", false);
+    show("homework-new", false);
+    show("homework-targets");
+    homeworkTargets.disabled = false;
+    resetHomeworkOptions(homeworkStudent, "Выберите ученика");
+    resetHomeworkOptions(homeworkBoard, "Выберите доску");
+    resetHomeworkOptions(homeworkLesson, "К доске целиком");
+    editHomework();
+    el("homework-dialog").showModal();
+
+    await loadHomeworkTarget(homeworkStudent, api("/api/students"),
+      ({ students }) => students.map(student => new Option(student.name + " (" + student.username + ")", student.id)),
+      "Добавьте ученика во вкладке «Ученики».", true);
+    if (homework !== editor || !el("homework-dialog").open || !homeworkStudent.value) return;
+    await loadHomeworkBoards();
+  };
+  homeworkStudent.onchange = loadHomeworkBoards;
+  homeworkBoard.onchange = loadHomeworkLessons;
+
   function editHomework(task) {
     homework.task = task?.id || uid();
     homework.create = !task;
+    homework.attachment = uid();
+    el("homework-initial-file").value = "";
     el("homework-text").value = task?.text || "";
     el("homework-due").value = task ? localDate(task.due) : "";
     show("homework-form");
-    el("homework-text").focus();
+    if (!homework.cabinet) el("homework-text").focus();
   }
 
   async function loadHomework() {
@@ -653,13 +768,13 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     show("homework-assignee", !homework.readOnly);
     el("homework-assignee").textContent = student ? student.name : "Сначала назначьте ученика на доску.";
     rows("homework-list", tasks.map(task => homeworkRow(task, {
-      ...(student ? { edit: editHomework, change: changeHomework } : {}),
+      ...(student ? { edit: editHomework, change: changeHomework, remove: item => changeHomework(item, "delete") } : {}),
       files: item => openFiles(item, homework.readOnly, loadHomework),
     })), "Заданий на этой доске пока нет.");
   }
 
   async function changeHomework(task, action) {
-    if (action === "delete" && !window.confirm("Удалить домашнее задание?")) return;
+    if (action === "delete" && !confirmHomeworkDeletion(task)) return;
     try {
       await boardApi(homework.id, "homework", { id: task.id, action, student: homework.student });
       await loadHomework();
@@ -670,6 +785,9 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
 
   async function openHomework(id, readOnly, report) {
     homework = { id, readOnly };
+    show("homework-list");
+    show("homework-targets", false);
+    homeworkTargets.disabled = true;
     show("homework-form", false);
     feedback("homework-error", "");
     try {
@@ -681,15 +799,48 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   }
 
   el("homework-new").onclick = () => editHomework();
+  el("homework-initial-file").onchange = () => { homework.attachment = uid(); };
   submit("homework-form", "homework-error", async (control) => {
     const due = Math.floor(new Date(el("homework-due").value).getTime() / 1000);
-    const text = el("homework-text").value;
-    const { id } = await boardApi(homework.id, "homework", {
-      id: homework.task, create: homework.create, student: homework.student, text, due,
-    });
+    const text = el("homework-text").value.trim();
+    const editor = homework;
+    const student = editor.cabinet ? homeworkStudent.value : editor.student;
+    const board = editor.cabinet ? homeworkLesson.value || homeworkBoard.value : editor.id;
+    if (editor.targetRequest) {
+      throw Object.assign(new Error("Дождитесь загрузки списка."), { status: 400 });
+    }
+    if (!student || !board) {
+      throw Object.assign(new Error("Выберите ученика и доску."), { status: 400 });
+    }
+    const data = { id: editor.task, create: editor.create, student, text, due };
+    const picker = el("homework-initial-file");
+    const status = el("homework-initial-status");
+    const file = picker.files[0];
+    if (file && (!file.size || file.size > 10 * 1024 * 1024)) {
+      throw Object.assign(new Error("Файл должен быть размером от 1 байта до 10 МиБ."), { status: 400 });
+    }
+    let result;
+    try {
+      homeworkTargets.disabled = true;
+      picker.disabled = true;
+      result = file
+        ? await saveHomeworkWithFile(board, data, file, editor.attachment, getClientId(),
+          percent => { status.textContent = "Загрузка файла · " + percent + "%"; })
+        : await boardApi(board, "homework", data);
+    } finally {
+      status.textContent = "";
+      picker.disabled = false;
+      if (homework === editor && editor.cabinet) homeworkTargets.disabled = false;
+    }
+    if (homework !== editor || !el("homework-dialog").open || editor.task !== data.id) return;
     show("homework-form", false);
-    await loadHomework();
-    if (control?.id === "homework-save-files") await openFiles({ id, text }, false, loadHomework);
+    const refresh = editor.cabinet ? () => teacherPortal("homework") : loadHomework;
+    if (editor.cabinet) {
+      el("homework-dialog").close();
+      feedback("teacher-homework-status", "Задание сохранено.");
+    }
+    await refresh();
+    if (control?.id === "homework-save-files") await openFiles({ id: result.id, text }, false, refresh);
   });
 
   async function profileTab(tab) {

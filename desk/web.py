@@ -285,6 +285,8 @@ class App:
         board_id, action = match.groups()
         if method in ("GET", "POST") and action in ("assignment", "notes", "homework", "lessons"):
             return self.school.board(request, method, board_id, action)
+        if method == "POST" and action == "homework-with-file":
+            return self.school.files.save_assignment(request, board_id)
         if method == "GET" and action == "sync":
             return self.sync(request, board_id)
         if method == "POST" and action == "leave":
@@ -642,12 +644,22 @@ class App:
             "/canvas.js": ("canvas.js", "text/javascript"),
             "/storage.js": ("storage.js", "text/javascript"),
             "/homework-files.js": ("homework-files.js", "text/javascript"),
+            "/pdf-preview.js": ("pdf-preview.js", "text/javascript"),
             "/learning.js": ("learning.js", "text/javascript"),
             "/plan.js": ("plan.js", "text/javascript"),
             "/school.js": ("school.js", "text/javascript"),
             "/socket.js": ("socket.js", "text/javascript"),
             "/sw.js": ("sw.js", "text/javascript"),
         }
+        if method == "GET" and re.fullmatch(
+            r"/pdfjs-6\.5\.438/(?:pdf(?:\.worker)?\.min\.mjs|"
+            r"cmaps/[\w-]+\.bcmap|standard_fonts/[\w-]+\.(?:pfb|ttf)|"
+            r"decoders/(?:openjpeg|jbig2)_nowasm_fallback\.js)", path,
+        ):
+            pdf_asset = STATIC / path.lstrip("/")
+            if pdf_asset.is_file():
+                mime = "text/javascript" if pdf_asset.suffix in (".mjs", ".js") else "application/octet-stream"
+                return 200, [("Content-Type", mime), ("Cache-Control", "public, max-age=31536000, immutable")], pdf_asset.read_bytes()
         if method == "GET" and (
             path in files or path in ("/teacher", "/students", "/student", "/student/register")
             or re.fullmatch(r"/(?:board|join|student/board)/[a-f0-9-]{36}", path)

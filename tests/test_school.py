@@ -6,13 +6,17 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request
 
+from PIL import Image
+
 from desk.__main__ import backup
+from desk.homework_files import ASSIGNMENT_CONTENT_TYPE
 from desk.messaging import Messengers, poll_telegram
 from desk.schema import DATABASE_VERSION
 from desk.sms import REMINDER_LEAD, SmsError, send_reminders
@@ -172,6 +176,106 @@ class SchoolTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM study_plans").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT student FROM board_students WHERE board=?", (self.board,)).fetchone()[0],
                              self.alice)
+
+    def test_homework_board_picker_is_private_and_lists_only_assigned_boards(self):
+        bob, _ = self.register("bob")
+        other_board = self.teacher.call("/api/boards", {"title": "Чужая доска"})["id"]
+        self.teacher.call("/api/boards/" + other_board + "/assignment", {"student": bob})
+        self.teacher.call(self.path + "/lessons", {"title": "Второй урок", "day": "2026-12-16"})
+        endpoint = "/api/students/" + self.alice + "/homework-boards"
+        self.assertEqual(self.teacher.call(endpoint)["boards"], [{"id": self.board, "title": "Урок 1"}])
+        self.assert_http(401, lambda: self.student.call(endpoint))
+        self.teacher.call(self.path + "/assignment", {"student": bob})
+        self.assertEqual(self.teacher.call(endpoint)["boards"], [])
+        self.assert_http(400, lambda: self.teacher.call(self.path + "/homework", {
+            "student": self.alice, "due": int(time.time()) + 3600, "text": "Проверка переназначения",
+        }))
+
+    def test_file_only_homework_is_saved_atomically_and_can_be_deleted_from_cabinet(self):
+        task, attachment = identity(), identity()
+        due = int(time.time()) + 3600
+        values = {"id": task, "student": self.alice, "text": " ", "due": due, "create": True}
+        pdf = b"%PDF-1.5\n%%EOF\n"
+        endpoint = "/api/students/homework/" + task
+
+        def board_upload(content, **fields):
+            metadata = json.dumps({**values, "filename": "Материалы.pdf", "attachment": attachment, **fields}).encode()
+            headers = {"Content-Type": ASSIGNMENT_CONTENT_TYPE, "X-Desk-Client": self.teacher.actor}
+            request = Request(self.base + self.path + "/homework-with-file",
+                              len(metadata).to_bytes(4, "big") + metadata + content, headers)
+            with self.teacher.http.open(request) as response:
+                return json.load(response)
+
+        self.assert_http(400, lambda: self.teacher.call(self.path + "/homework", values))
+        self.assert_http(415, lambda: board_upload(b"invalid"))
+        self.assertEqual(self.student.call("/api/student/cabinet?section=homework")["items"], [])
+        self.assertEqual(board_upload(pdf), {"id": task})
+        self.assertEqual(board_upload(pdf), {"id": task})
+        rows = self.student.call("/api/student/cabinet?section=homework")["items"]
+        self.assertEqual([(row["id"], row["text"], row["material_name"]) for row in rows],
+                         [(task, "", "Материалы.pdf")])
+        material = endpoint + "/files/" + attachment
+        self.assert_http(400, lambda: self.teacher.call(material + "?remove", {}))
+        self.assertEqual(self.teacher.call(self.path + "/homework", dict(values, create=False)), {"id": task})
+        held = self.teacher.call(endpoint + "/files")
+        self.assertEqual(len(held["files"]), 1)
+        self.assertEqual(held["files"][0]["mime"], "application/pdf")
+        self.assert_http(401, lambda: self.student.call(endpoint + "/delete", {}))
+        self.student.call(endpoint.replace("/students/", "/student/") + "/files?submit",
+                          {"attempt": identity(), "comment": "Решил"})
+        self.assertEqual(self.teacher.call(endpoint + "/delete", {}), {})
+        self.assertEqual(self.teacher.call(endpoint + "/delete", {}), {})
+        self.assertEqual(self.student.call("/api/student/cabinet?section=homework")["items"], [])
+        self.assertEqual(self.teacher.call("/api/students/cabinet?section=homework")["items"], [])
+        with Store(self.database).connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM homework_files").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM homework_attempts").fetchone()[0], 0)
+
+    def test_photo_pdf_is_scoped_to_one_homework_attempt(self):
+        task = self.task(int(time.time()) + 3600)
+        other_task = self.task(int(time.time()) + 3600, "Другое задание")
+        attempt = identity()
+        teacher = f"/api/students/homework/{task}/files"
+        student = f"/api/student/homework/{task}/files"
+        export = "/" + attempt + "?photos-pdf"
+        _, outsider = self.register("boris")
+
+        def upload_photo(attempt_id, filename, format):
+            data = BytesIO()
+            with Image.new("RGB", (60, 40), "blue") as image:
+                image.save(data, format)
+            headers = {"X-Desk-File-Name": quote(filename), "X-Desk-Attempt": attempt_id}
+            request = Request(self.base + student + "/" + identity() + "?upload", data.getvalue(), headers)
+            with self.student.http.open(request) as reply:
+                self.assertEqual(reply.status, 201)
+
+        def download(client, path):
+            with client.http.open(self.base + path) as reply:
+                self.assertEqual(reply.headers["Content-Type"], "application/pdf")
+                self.assertIn("attachment;", reply.headers["Content-Disposition"])
+                self.assertEqual(reply.headers["Cache-Control"], "no-store")
+                payload = reply.read()
+                self.assertTrue(payload.startswith(b"%PDF-"))
+                return payload
+
+        upload_photo(attempt, "Фото.jpg", "JPEG")
+        self.assertIn(b"/Count 1", download(self.student, student + export))
+        self.assert_http(404, lambda: download(self.teacher, teacher + export))
+        self.assert_http(404, lambda: download(outsider, student + export))
+        self.assert_http(401, lambda: download(Client(self.base), student + export))
+        self.student.call(student + "?submit", {"attempt": attempt})
+        self.assertIn(b"/Count 1", download(self.teacher, teacher + export))
+        self.assert_http(404, lambda: download(self.teacher, teacher.replace(task, other_task) + export))
+
+        self.teacher.call(teacher + "?review", {"attempt": attempt, "status": "returned", "comment": "Ещё раз"})
+        next_attempt = identity()
+        upload_photo(next_attempt, "Лист А.png", "PNG")
+        upload_photo(next_attempt, "Лист Б.png", "PNG")
+        self.student.call(student + "?submit", {"attempt": next_attempt})
+        self.assertIn(b"/Count 1", download(self.teacher, teacher + export))
+        self.assertIn(b"/Count 2", download(self.teacher, teacher + "/" + next_attempt + "?photos-pdf"))
+        self.teacher.call(f"/api/students/homework/{task}/delete", {})
+        self.assert_http(404, lambda: download(self.teacher, teacher + export))
 
     def test_files_are_private_and_submission_history_survives_retry_and_restore(self):
         task = self.task(int(time.time()) + 3600)

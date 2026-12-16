@@ -535,7 +535,7 @@ class Workspace {
         show("login-switch");
       }
     }
-    for (const id of ["editor", "invite", "export-dialog", "notes-dialog", "assignment-dialog", "homework-files-dialog", "homework-dialog", "profile-dialog", "lessons-dialog"]) {
+    for (const id of ["editor", "invite", "export-dialog", "notes-dialog", "assignment-dialog", "homework-pdf-dialog", "homework-files-dialog", "homework-dialog", "profile-dialog", "lessons-dialog"]) {
       if (el(id).open) el(id).close();
     }
     return true;

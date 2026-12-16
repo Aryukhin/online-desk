@@ -214,6 +214,7 @@ dialog form, .invite-panel { display: grid; gap: 12px; }
 .card-notes { position: absolute; top: 109px; right: 8px; z-index: 1; padding-inline: 8px; }
 #notes-dialog, #homework-dialog { width: min(calc(100% - 24px), 580px); }
 #homework-assignee { color: var(--muted); }
+.homework-targets { border: 0; padding: 0; margin: 0; min-width: 0; }
 @media (max-width: 1120px) {
   .board-header { flex-wrap: wrap; gap: 6px 10px; padding: 8px 12px; }
   .header-actions { flex: 0 1 auto; flex-wrap: wrap; }
@@ -412,6 +413,8 @@ button.plan-topic:hover:not(:disabled) { background: none; }
 .file-drop { display: grid; gap: 8px; margin: 12px 0; border: 1px dashed #a5b7d4; border-radius: 10px; padding: 14px; }
 #homework-attempts article { padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
 #homework-attempts p + p { margin-top: 6px; }
+#homework-response-export:empty { display: none; }
+#homework-attempts article > button { margin-block: 4px 8px; }
 
 /* Personal study area in the teacher profile */
 #teacher-profile { max-width: 1080px; }
@@ -485,3 +488,19 @@ button.plan-topic:hover:not(:disabled) { background: none; }
   #teacher-plan .plan-topic { gap: 12px; }
   #teacher-plan .plan-disk { font-size: 1rem; }
 }
+
+.homework-files li > span { overflow-wrap: anywhere; min-width: 0; flex: 1 1 10rem; }
+.homework-files button { margin-left: 0; }
+#homework-initial-status:empty, #homework-pdf-message:empty { display: none; }
+#homework-pdf-dialog {
+  width: min(960px, calc(100% - 24px)); height: min(900px, calc(100dvh - 24px));
+  max-height: calc(100dvh - 24px); padding: clamp(10px, 2vw, 20px);
+}
+#homework-pdf-dialog[open] { display: flex; flex-direction: column; gap: 8px; }
+.pdf-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pdf-toolbar h2 { overflow-wrap: anywhere; min-width: 0; }
+.pdf-actions, .pdf-pages { display: flex; align-items: center; gap: 8px; }
+.pdf-pages { justify-content: center; }
+.pdf-pages button { min-width: 44px; min-height: 44px; }
+.pdf-viewport { min-height: 0; flex: 1; overflow: auto; background: #f3f6fb; border-radius: 8px; }
+.pdf-viewport canvas { display: block; max-width: 100%; height: auto; margin: 0 auto; }
