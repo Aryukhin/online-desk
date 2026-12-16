@@ -1,5 +1,7 @@
+import asyncio
 import json
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import contextmanager
@@ -9,6 +11,9 @@ from unittest.mock import patch
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
+import desk.web
+from desk.asgi import LiveBoard
+from desk.store import encode
 from tests.asgi_server import serve
 from tests.test_desk import Client, PASSWORD, identity, put, stroke
 
@@ -159,3 +164,206 @@ class SocketTests(unittest.TestCase):
                 state(teacher, lambda frame: frame["state"]["participants"] == 2)
                 state(teacher, lambda frame: frame["state"]["participants"] == 1)
                 self.assertEqual(receive(guest, lambda f: f["type"] == "error")["status"], 408)
+
+    def test_multiple_previews_persist_through_commit_cancel_and_replay(self):
+        with self.open(client=self.teacher) as teacher:
+            state(teacher)
+            with self.open("guest") as guest:
+                state(guest)
+                state(teacher, lambda frame: frame["state"]["participants"] == 2)
+                first = put({**stroke(), "points": [[10, 10], [20, 10]]})
+                second = put({**stroke(), "points": [[10, 30], [20, 30]]})
+                third = put({**stroke(), "points": [[10, 50]]})
+                seen = {}
+
+                def apply_patch(frame):
+                    patch_data = frame["preview"]
+                    for oid in patch_data["remove"]:
+                        seen.pop(oid, None)
+                    for item in patch_data["replace"]:
+                        seen[item["id"]] = item["value"]
+                    for item in patch_data["append"]:
+                        prev = seen[item["id"]]
+                        seen[item["id"]] = {**prev, "points": prev["points"] + item["points"]}
+                    return patch_data
+
+                send(teacher, "preview", data={"id": first["object"], "item": first["value"]})
+                p1 = apply_patch(state(guest, lambda f: any(p["id"] == first["object"] for p in f["preview"]["replace"])))
+                self.assertEqual(p1["remove"], [])
+
+                send(teacher, "preview", data={"id": second["object"], "item": second["value"]})
+                p2 = apply_patch(state(guest, lambda f: any(p["id"] == second["object"] for p in f["preview"]["replace"])))
+                self.assertEqual(p2["remove"], [])
+
+                send(teacher, "preview", data={"id": third["object"], "item": third["value"]})
+                p3 = apply_patch(state(guest, lambda f: any(p["id"] == third["object"] for p in f["preview"]["replace"])))
+                self.assertEqual(p3["remove"], [])
+                self.assertEqual(set(seen), {first["object"], second["object"], third["object"]})
+
+                send(teacher, "preview", data={"id": third["object"], "offset": 1, "points": [[30, 50]]})
+                p_append = apply_patch(state(guest, lambda f: bool(f["preview"]["append"])))
+                self.assertEqual(p_append["remove"], [])
+                self.assertEqual(seen[third["object"]]["points"], [[10, 50], [30, 50]])
+
+                send(teacher, "operation", data=first, reply=identity())
+                ack1 = receive(teacher, lambda f: f["type"] == "ack")["result"]
+                self.assertEqual(ack1["status"], "applied")
+                f1 = state(guest, lambda f: any(e["id"] == first["id"] for e in f["state"].get("events", [])))
+                self.assertEqual(apply_patch(f1)["remove"], [first["object"]])
+                self.assertEqual(set(seen), {second["object"], third["object"]})
+
+                # Matching cancel removes only second, leaving third visible.
+                send(teacher, "preview", data={"id": second["object"], "item": None})
+                f_cancel = state(guest, lambda f: second["object"] in f["preview"]["remove"])
+                self.assertEqual(apply_patch(f_cancel)["remove"], [second["object"]])
+                self.assertEqual(set(seen), {third["object"]})
+
+                third_full = {**third, "value": {**third["value"], "points": [[10, 50], [30, 50]]}}
+                send(teacher, "operation", data=third_full, reply=identity())
+                ack3 = receive(teacher, lambda f: f["type"] == "ack")["result"]
+                self.assertEqual(ack3["status"], "applied")
+                f3 = state(guest, lambda f: any(e["id"] == third_full["id"] for e in f["state"].get("events", [])))
+                self.assertEqual(apply_patch(f3)["remove"], [third["object"]])
+                self.assertEqual(seen, {})
+
+                # Idempotent replay of first preserves original result without duplicate objects.
+                send(teacher, "operation", data=first, client=self.teacher.actor, reply=identity())
+                replayed = receive(teacher, lambda f: f["type"] == "ack")["result"]
+                self.assertEqual(replayed, ack1)
+                objects = self.teacher.call(self.path + "/sync")["objects"]
+                self.assertEqual([obj["id"] for obj in objects], [first["object"], third["object"]])
+
+    def test_previews_bounded_expire_and_clean_up_on_disconnect(self):
+        with self.open("guest") as guest:
+            state(guest)
+            with patch("desk.web.MAX_PREVIEWS_PER_ACTOR", 2), self.open(client=self.teacher) as teacher:
+                state(teacher)
+                state(guest, lambda frame: frame["state"]["participants"] == 2)
+                ids = [identity(), identity(), identity()]
+                for idx, oid in enumerate(ids):
+                    send(teacher, "preview", data={"id": oid, "item": {**stroke(), "points": [[10 + idx * 10, 20]]}})
+                    frame = state(guest, lambda f, target=oid: any(p["id"] == target for p in f["preview"]["replace"]))
+                    if idx == 2:
+                        self.assertEqual(frame["preview"]["remove"], [ids[0]])
+            # Disconnect removes remaining previews for that connection.
+            removed = set()
+            while not {ids[1], ids[2]} <= removed:
+                frame = state(guest)
+                removed.update(frame["preview"]["remove"])
+            self.assertTrue({ids[1], ids[2]} <= removed)
+
+        self.assertGreater(desk.web.PREVIEW_WINDOW, 12)
+        with patch("desk.web.PREVIEW_WINDOW", 0.25), self.open("guest") as guest:
+            state(guest)
+            with self.open(client=self.teacher) as teacher:
+                state(teacher)
+                oid = identity()
+                send(teacher, "preview", data={"id": oid, "item": {**stroke(), "points": [[40, 40]]}})
+                state(guest, lambda f: any(p["id"] == oid for p in f["preview"]["replace"]))
+                state(guest, lambda f: oid in f["preview"]["remove"])
+
+    def test_blocked_ack_send_allows_preview_intake_and_retains_finished_preview(self):
+        original_send = LiveBoard.send_json
+        ack_blocked = threading.Event()
+        gate = {"loop": None, "event": None, "held": False}
+
+        async def block_first_ack(client, message):
+            if message["type"] == "ack" and (client.actor or "").startswith("teacher:") and not gate["held"]:
+                gate["held"] = True
+                gate["loop"] = asyncio.get_running_loop()
+                gate["event"] = asyncio.Event()
+                async with client.send_lock:
+                    ack_blocked.set()
+                    await gate["event"].wait()
+                    await client.send({"type": "websocket.send", "text": encode(message)})
+                return
+            await original_send(client, message)
+
+        with patch.object(LiveBoard, "send_json", block_first_ack), self.open(client=self.teacher) as teacher:
+            state(teacher)
+            with self.open("guest") as guest:
+                state(guest)
+                state(teacher, lambda frame: frame["state"]["participants"] == 2)
+                first = put({**stroke(), "points": [[10, 10], [30, 10]]})
+                second = put({**stroke(), "points": [[10, 40], [30, 40]]})
+                try:
+                    send(teacher, "preview", data={"id": first["object"], "item": first["value"]})
+                    state(guest, lambda f: any(p["id"] == first["object"] for p in f["preview"]["replace"]))
+                    send(teacher, "operation", data=first, reply=identity())
+                    self.assertTrue(ack_blocked.wait(3), "First ack send was not blocked")
+                    f1 = state(guest, lambda f: any(e["id"] == first["id"] for e in f["state"].get("events", [])))
+                    self.assertEqual(f1["preview"]["remove"], [first["object"]])
+
+                    # Submit second stroke preview while the first ack transmission is blocked.
+                    send(teacher, "preview", data={"id": second["object"], "item": {**second["value"], "points": [[10, 40]]}})
+                    state(guest, lambda f: any(p["id"] == second["object"] for p in f["preview"]["replace"]))
+                    send(teacher, "preview", data={"id": second["object"], "offset": 1, "points": [[30, 40]]})
+                    state(guest, lambda f: any(p["id"] == second["object"] for p in f["preview"]["append"]))
+
+                    # Hold past LIVE_WINDOW (3s) so prune_ephemeral runs multiple cycles before second stroke commits.
+                    time.sleep(desk.web.LIVE_WINDOW + 0.6)
+                    send(teacher, "presence", data={"cursor": [55, 65]})
+                    removed_during_hold = set()
+                    while True:
+                        frame = state(guest)
+                        removed_during_hold.update(frame["preview"]["remove"])
+                        if any(c["point"] == [55, 65] for c in frame["state"]["cursors"]):
+                            break
+                    self.assertNotIn(second["object"], removed_during_hold)
+                finally:
+                    if gate["loop"] and gate["event"]:
+                        gate["loop"].call_soon_threadsafe(gate["event"].set)
+
+                ack1 = receive(teacher, lambda f: f["type"] == "ack")["result"]
+                self.assertEqual(ack1["status"], "applied")
+                send(teacher, "operation", data=second, reply=identity())
+                ack2 = receive(teacher, lambda f: f["type"] == "ack")["result"]
+                self.assertEqual(ack2["status"], "applied")
+                f2 = state(guest, lambda f: any(e["id"] == second["id"] for e in f["state"].get("events", [])))
+                self.assertEqual(f2["preview"]["remove"], [second["object"]])
+
+    def test_multi_ack_backlog_keeps_queued_previews_alive(self):
+        with patch("desk.web.PREVIEW_WINDOW", 0.5), self.open("guest") as guest:
+            state(guest)
+            with self.open(client=self.teacher) as teacher:
+                state(teacher)
+                state(guest, lambda frame: frame["state"]["participants"] == 2)
+                first = put({**stroke(), "points": [[10, 10], [30, 10]]})
+                second = put({**stroke(), "points": [[10, 30], [30, 30]]})
+                third = put({**stroke(), "points": [[10, 50], [30, 50]]})
+                for op in (first, second, third):
+                    send(teacher, "preview", data={"id": op["object"], "item": op["value"]})
+                    state(guest, lambda f, target=op["object"]: any(p["id"] == target for p in f["preview"]["replace"]))
+
+                removed = set()
+                def drain_until(predicate):
+                    while True:
+                        frame = state(guest)
+                        removed.update(frame["preview"]["remove"])
+                        if predicate(frame):
+                            return frame
+
+                time.sleep(0.28)
+                send(teacher, "operation", data=first, reply=identity())
+                self.assertEqual(receive(teacher, lambda f: f["type"] == "ack")["result"]["status"], "applied")
+                drain_until(lambda f: any(e["id"] == first["id"] for e in f["state"].get("events", [])))
+                self.assertNotIn(third["object"], removed)
+
+                # Sleep past original 0.5s PREVIEW_WINDOW; operation progress must refresh third preview.
+                time.sleep(0.32)
+                send(teacher, "operation", data=second, reply=identity())
+                self.assertEqual(receive(teacher, lambda f: f["type"] == "ack")["result"]["status"], "applied")
+                drain_until(lambda f: any(e["id"] == second["id"] for e in f["state"].get("events", [])))
+                self.assertNotIn(third["object"], removed)
+
+                time.sleep(0.32)
+                send(teacher, "operation", data=third, reply=identity())
+                self.assertEqual(receive(teacher, lambda f: f["type"] == "ack")["result"]["status"], "applied")
+                f3 = drain_until(lambda f: any(e["id"] == third["id"] for e in f["state"].get("events", [])))
+                self.assertEqual(f3["preview"]["remove"], [third["object"]])
+
+                # Orphaned preview with no subsequent operation progress still expires cleanly.
+                orphan = identity()
+                send(teacher, "preview", data={"id": orphan, "item": {**stroke(), "points": [[10, 70], [30, 70]]}})
+                state(guest, lambda f: any(p["id"] == orphan for p in f["preview"]["replace"]))
+                state(guest, lambda f: orphan in f["preview"]["remove"])

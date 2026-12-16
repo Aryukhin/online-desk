@@ -310,6 +310,7 @@ class Workspace {
     });
     this.client = getClientId();
     this.writeChain = Promise.resolve();
+    this.cacheChain = Promise.resolve();
   }
 
   async connect() {
@@ -337,6 +338,7 @@ class Workspace {
       },
     });
     window.addEventListener("pagehide", () => {
+      if (this.shown && (this.cacheTimer || this.confirmed.length)) this.saveCache();
       this.socket.suspend();
       this.connected = false;
     });
@@ -465,7 +467,7 @@ class Workspace {
     this.previews = [];
     this.cursors = [];
     this.lasers = [];
-    if (this.shown && this.cacheTimer && !this.canvas.drag) this.saveCache();
+    if (this.shown && (this.cacheTimer || this.confirmed.length) && !this.canvas.drag) this.saveCache();
     if (!this.shown && this.cacheKey) {
       const saved = await storage.snapshot(this.cacheKey).catch(() => null);
       if (this.connected || this.stopped) return;
@@ -516,10 +518,19 @@ class Workspace {
     if (![401, 403, 404, 422].includes(error.status)) return false;
     this.stopped = true;
     this.connected = false;
+    clearTimeout(this.cacheTimer);
+    this.cacheTimer = null;
     this.socket?.suspend();
     this.closeInlineText();
     this.canvas?.abort();
-    if (this.cacheKey) void storage.forgetSnapshot(this.cacheKey).catch(() => {});
+    if (this.cacheKey) {
+      const key = this.cacheKey;
+      void storage.forgetSnapshot(key).catch(() => {});
+      this.cacheChain = this.cacheChain
+        .catch(() => {})
+        .then(() => storage.forgetSnapshot(key))
+        .catch(() => {});
+    }
     if (error.status === 401 && this.student) {
       school.requireStudent();
     } else if (error.status === 401 && this.teacher) {
@@ -595,13 +606,19 @@ class Workspace {
     clearTimeout(this.cacheTimer);
     this.cacheTimer = null;
     if (!this.cacheKey || this.localUnavailable || this.stopped) return;
+    const key = this.cacheKey;
+    const snapshot = { title: this.title, objects: [...this.base.values()] };
     const confirmed = this.confirmed.splice(0);
-    void storage.saveSnapshot(this.cacheKey, { title: this.title, objects: [...this.base.values()] }, confirmed)
-      .catch(() => {
-        this.localUnavailable = true;
-        if (!this.stopped) notice("Браузер не смог сохранить копию доски на устройстве.");
-        this.render(false);
-      });
+    this.cacheChain = this.cacheChain.then(() => {
+      if (this.stopped) return;
+      return storage.saveSnapshot(key, snapshot, confirmed);
+    }).catch(() => {
+      if (this.stopped) return;
+      this.confirmed.unshift(...confirmed);
+      this.localUnavailable = true;
+      notice("Браузер не смог сохранить копию доски на устройстве.");
+      this.render(false);
+    });
   }
 
   ready() {
@@ -791,9 +808,11 @@ class Workspace {
         position: Number.MAX_SAFE_INTEGER });
     }
     this.render(!newStroke);
+    const pendingWrite = storage.enqueue(item);
+    pendingWrite.catch(() => {});
     this.writeChain = this.writeChain.then(async () => {
       try {
-        item.index = await storage.enqueue(item);
+        item.index = await pendingWrite;
       } catch {
         item.index = null;
         this.localUnavailable = true;
@@ -810,9 +829,12 @@ class Workspace {
   async flush() {
     if (this.saving || this.stopped || !this.connected) return;
     this.saving = true;
+    let retry = false;
     try {
       while (this.queue.length && this.queue[0].index !== undefined && this.connected && !this.stopped) {
-        const { op, actor, index } = this.queue[0];
+        const entry = this.queue[0];
+        const { op, actor, index } = entry;
+        const ws = this.socket.ws;
         const beforeSnap = new Map();
         if (op.kind === "put" || op.kind === "delete") {
           beforeSnap.set(op.object, this.base.get(op.object) || null);
@@ -829,13 +851,20 @@ class Workspace {
             notice(this.saveError);
             result = {};
           } else {
-            if (this.socket.ws) this.socket.drop(this.socket.ws);
-            this.connected = false;
+            if (ws && this.socket.ws === ws) {
+              this.socket.drop(ws);
+              this.connected = false;
+            } else if (this.connected && this.socket.ws) {
+              retry = true;
+            }
             return;
           }
         }
         const changedList = result.changes || (result.change ? [result.change] : []);
-        if (result.status === "applied") {
+        const stale = this.cursor !== null && result.seq !== undefined && result.seq <= this.cursor
+          && changedList.some((after) => (this.observed.get(after.id) || 0) > result.seq
+            || (after.value !== null && this.base.get(after.id)?.revision !== op.id));
+        if (result.status === "applied" && !stale) {
           if (op.kind === "undo") {
             const prev = this.committedUndo.pop();
             if (prev) this.committedRedo.push(prev);
@@ -861,9 +890,12 @@ class Workspace {
         }
         if (result.skipped) notice("Изменённый собеседником объект пропущен, отменено предыдущее действие.");
         if (result.status === "empty") notice(op.kind === "redo" ? "Нечего повторять." : "Нет действий для отмены.");
-        if (index !== null) this.confirmed.push(index);
+        const pos = this.queue.indexOf(entry);
+        if (pos !== -1) {
+          this.queue.splice(pos, 1);
+          if (index !== null) this.confirmed.push(index);
+        }
         this.scheduleCache();
-        this.queue.shift();
         // Acknowledging a stroke already on the canvas does not need to rebuild the scene.
         const visible = this.canvas.objects.get(op.object);
         const strokeAcknowledged = result.status === "applied" && op.kind === "put" && op.expected === null
@@ -877,6 +909,7 @@ class Workspace {
     } finally {
       this.saving = false;
       this.render(false);
+      if (retry && this.connected && !this.stopped) void this.flush();
     }
   }
 
@@ -905,6 +938,7 @@ class Workspace {
   clearPreview(id, cancel) {
     clearTimeout(this.previewWait);
     this.previewWait = 0;
+    if (!cancel && this.activePreview?.id === id) this.sendPreview();
     this.activePreview = this.sentPreview = null;
     if (cancel) this.socket.send("preview", { id, item: null });
   }

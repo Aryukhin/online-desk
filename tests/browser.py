@@ -3,6 +3,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 from base64 import b64decode
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +11,7 @@ from urllib.parse import urlparse
 
 from playwright.sync_api import expect, sync_playwright
 
-from desk.asgi import LiveBoard
+from desk.asgi import Disconnected, LiveBoard
 from tests.asgi_server import serve
 from tests.test_desk import PASSWORD
 
@@ -467,6 +468,590 @@ def check_navigation_gestures(browser, url):
     context.close()
 
 
+def draw_stylus_path(cdp, page, points, release=True):
+    first = points[0]
+    x, y = canvas_point(page, *first)
+    cdp.send("Input.dispatchMouseEvent", {
+        "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1,
+        "clickCount": 1, "pointerType": "pen",
+    })
+    for pos in points[1:]:
+        x, y = canvas_point(page, *pos)
+        cdp.send("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 1,
+            "clickCount": 1, "pointerType": "pen",
+        })
+    if release:
+        end = points[-1]
+        x, y = canvas_point(page, *end)
+        cdp.send("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0,
+            "clickCount": 1, "pointerType": "pen",
+        })
+
+
+def sample_layer_pixel(page, layer_id, point, hex_color, present=True):
+    rgb = [int(hex_color[i:i + 2], 16) for i in (1, 3, 5)]
+    matched = page.evaluate(
+        """async ([layerId, x, y, rgb]) => {
+            await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+            const layer = document.getElementById(layerId);
+            const canvas = document.getElementById("canvas");
+            if (!canvas.clientWidth || !layer.width) return false;
+            const scale = layer.width / canvas.clientWidth;
+            const data = layer.getContext("2d").getImageData(Math.round(x * scale), Math.round(y * scale), 1, 1).data;
+            return data[3] > 170 && rgb.every((part, i) => Math.abs(part - data[i]) < 12);
+        }""",
+        [layer_id, *point, rgb],
+    )
+    assert matched is present, f"Expected {layer_id} pixel at {point} color {hex_color} present={present}, got {matched}"
+
+
+def queued_entries(page, board):
+    return page.evaluate(
+        """async (board) => {
+            const db = await new Promise((resolve) => {
+                const r = indexedDB.open("online-desk", 2);
+                r.onsuccess = () => resolve(r.result);
+            });
+            return new Promise((resolve) => {
+                const r = db.transaction("queue").objectStore("queue").getAll();
+                r.onsuccess = () => {
+                    db.close();
+                    resolve(r.result.filter((item) => item.board.startsWith(board + ":")));
+                };
+            });
+        }""",
+        board,
+    )
+
+
+def check_stylus_sync_resilience(browser, url):
+    teacher_context = browser.new_context(viewport={"width": 1200, "height": 780}, has_touch=True)
+    guest_context = browser.new_context(viewport={"width": 1200, "height": 780})
+    teacher = teacher_context.new_page()
+    guest = guest_context.new_page()
+    cdp = teacher_context.new_cdp_session(teacher)
+    errors = []
+    teacher.on("pageerror", lambda error: errors.append(str(error)))
+    guest.on("pageerror", lambda error: errors.append(str(error)))
+
+    teacher_sent, teacher_recv, guest_recv = [], [], []
+
+    def track_teacher(socket):
+        socket.on("framesent", lambda payload: teacher_sent.append(json.loads(payload)))
+        socket.on("framereceived", lambda payload: teacher_recv.append(json.loads(payload)))
+
+    def track_guest(socket):
+        socket.on("framereceived", lambda payload: guest_recv.append(json.loads(payload)))
+
+    teacher.on("websocket", track_teacher)
+    guest.on("websocket", track_guest)
+
+    def open_temp_board(title):
+        teacher.goto(url + "/teacher?section=boards")
+        teacher.get_by_role("button", name="Новая доска").click()
+        teacher.get_by_label("Название", exact=True).fill(title)
+        teacher.get_by_role("button", name="Сохранить", exact=True).click()
+        saved(teacher)
+        board_id = urlparse(teacher.url).path.split("/")[-1]
+        invite = state(teacher, board_id)["invite"]
+        guest.goto(url + "/join/" + board_id + "#" + invite)
+        saved(guest)
+        return board_id
+
+    teacher.goto(url + "/teacher")
+    teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
+    teacher.get_by_role("button", name="Войти").click()
+    teacher.get_by_role("link", name="Мои доски").click()
+    expect(teacher.get_by_role("button", name="Новая доска")).to_be_visible(timeout=7000)
+
+    # Phase 1: Gated first ack, rapid pen words/fractions/dots, mid-stroke ack release + collaborator draw/move,
+    # immediate overlay/scene pixel sampling, and preview persistence on the second client during backlog.
+    board = open_temp_board("Синхронизация пера")
+    guest.get_by_role("button", name="Перо", exact=True).click()
+    guest.get_by_role("button", name="Красный", exact=True).click()
+    guest.get_by_label("Толщина пера").select_option("8")
+    draw(guest, (760, 220), (860, 220))
+    saved(guest)
+    pixel(teacher, (810, 220), "#c53947")
+    mover_id = state(teacher, board)["objects"][0]["id"]
+
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    teacher.get_by_label("Толщина пера").select_option("8")
+    teacher_sent.clear()
+    teacher_recv.clear()
+    guest_recv.clear()
+
+    original_send = LiveBoard.send_json
+    ack_held = threading.Event()
+    gate_state = {"loop": None, "event": None, "gated": False}
+
+    async def gated_first_ack(self, message):
+        if message["type"] == "ack" and (self.actor or "").startswith("teacher:") and not gate_state["gated"]:
+            gate_state["gated"] = True
+            gate_state["loop"] = asyncio.get_running_loop()
+            gate_state["event"] = asyncio.Event()
+            ack_held.set()
+            await gate_state["event"].wait()
+        return await original_send(self, message)
+
+    with patch.object(LiveBoard, "send_json", gated_first_ack):
+        try:
+            # Stroke 1: word-like polyline; gate holds its ack while state frames continue flowing.
+            draw_stylus_path(cdp, teacher, [(300, 180), (360, 180), (360, 220)])
+            assert ack_held.wait(5), "First teacher ack was not gated"
+            sample_layer_pixel(teacher, "canvas", (330, 180), "#275fe5", present=True)
+            sample_layer_pixel(teacher, "canvas-overlay", (330, 180), "#275fe5", present=False)
+
+            # Stroke 2: fraction numerator drawn while first ack is still gated.
+            draw_stylus_path(cdp, teacher, [(420, 175), (470, 175)])
+            sample_layer_pixel(teacher, "canvas", (445, 175), "#275fe5", present=True)
+            pixel(guest, (445, 175), "#275fe5")
+
+            # Stroke 3: fraction bar drawn while first ack is still gated; Stroke 2 preview must remain visible on guest.
+            draw_stylus_path(cdp, teacher, [(410, 200), (480, 200)])
+            sample_layer_pixel(teacher, "canvas", (445, 200), "#275fe5", present=True)
+            pixel(guest, (445, 200), "#275fe5")
+            sample_layer_pixel(guest, "canvas-overlay", (445, 175), "#275fe5", present=True)
+            sample_layer_pixel(guest, "canvas-overlay", (445, 200), "#275fe5", present=True)
+
+            # Stroke 4: single-point punctuation dot while first ack is still gated.
+            draw_stylus_path(cdp, teacher, [(505, 200)])
+            sample_layer_pixel(teacher, "canvas", (505, 200), "#275fe5", present=True)
+            pixel(guest, (505, 200), "#275fe5")
+            sample_layer_pixel(guest, "canvas-overlay", (445, 175), "#275fe5", present=True)
+
+            # Stroke 5: start stroke and hold pen down while guest draws + moves and earlier ack releases mid-stroke.
+            draw_stylus_path(cdp, teacher, [(300, 260), (360, 260)], release=False)
+            sample_layer_pixel(teacher, "canvas-overlay", (330, 260), "#275fe5", present=True)
+
+            guest.get_by_role("button", name="Зелёный", exact=True).click()
+            draw(guest, (760, 320), (860, 320))
+            guest.get_by_role("button", name="Выбор", exact=True).click()
+            draw(guest, (810, 220), (810, 270))
+            saved(guest)
+            pixel(teacher, (810, 270), "#c53947")
+            pixel(teacher, (810, 320), "#14795c")
+
+            # Release the gated first ack mid-stroke.
+            acks_before_release = sum(1 for f in teacher_recv if f["type"] == "ack")
+            assert acks_before_release == 0
+            gate_state["loop"].call_soon_threadsafe(gate_state["event"].set)
+            for _ in range(50):
+                if any(f["type"] == "ack" for f in teacher_recv):
+                    break
+                teacher.wait_for_timeout(50)
+            assert any(f["type"] == "ack" for f in teacher_recv), "Released ack never arrived mid-stroke"
+
+            # Active stroke must still be intact on overlay after collaborator redraw and prior ack.
+            sample_layer_pixel(teacher, "canvas-overlay", (330, 260), "#275fe5", present=True)
+            for pt in ((330, 180), (445, 175), (445, 200), (505, 200)):
+                sample_layer_pixel(teacher, "canvas", pt, "#275fe5", present=True)
+
+            # Finish Stroke 5 and verify synchronous transfer from overlay to scene on the next frame.
+            x_end, y_end = canvas_point(teacher, 430, 260)
+            cdp.send("Input.dispatchMouseEvent", {
+                "type": "mouseMoved", "x": x_end, "y": y_end, "button": "none", "buttons": 1,
+                "clickCount": 1, "pointerType": "pen",
+            })
+            cdp.send("Input.dispatchMouseEvent", {
+                "type": "mouseReleased", "x": x_end, "y": y_end, "button": "left", "buttons": 0,
+                "clickCount": 1, "pointerType": "pen",
+            })
+            sample_layer_pixel(teacher, "canvas", (330, 260), "#275fe5", present=True)
+            sample_layer_pixel(teacher, "canvas", (400, 260), "#275fe5", present=True)
+            sample_layer_pixel(teacher, "canvas-overlay", (330, 260), "#275fe5", present=False)
+        finally:
+            if gate_state["loop"] and gate_state["event"]:
+                gate_state["loop"].call_soon_threadsafe(gate_state["event"].set)
+
+    saved(teacher)
+    saved(guest)
+    queued_ops(teacher, board, 0)
+
+    # Prove overlap and non-destructive previews from recorded WebSocket frames.
+    sent_ops = [f["data"] for f in teacher_sent if f["type"] == "operation"]
+    assert len(sent_ops) == 5, sent_ops
+    assert all(op["kind"] == "put" and op["expected"] is None for op in sent_ops)
+    expected_ids = [op["object"] for op in sent_ops]
+    assert len(set(expected_ids)) == 5
+    first_ack_idx = next(i for i, f in enumerate(teacher_recv) if f["type"] == "ack")
+    remote_state_before_ack = any(
+        f["type"] == "state" and any(e["id"] not in {op["id"] for op in sent_ops} for e in f["state"].get("events", []))
+        for f in teacher_recv[:first_ack_idx]
+    )
+    assert remote_state_before_ack, "Expected collaborator state frames before writer's first ack"
+
+    # Stroke 2 preview must not be removed on guest before Stroke 2 commits.
+    stroke2_id, stroke2_op_id = expected_ids[1], sent_ops[1]["id"]
+    seen_stroke2_preview = False
+    committed_stroke2 = False
+    for frame in guest_recv:
+        if frame["type"] != "state":
+            continue
+        if any(item["id"] == stroke2_id for item in frame["preview"]["replace"]):
+            seen_stroke2_preview = True
+        if any(ev["id"] == stroke2_op_id for ev in frame["state"].get("events", [])):
+            committed_stroke2 = True
+        if stroke2_id in frame["preview"]["remove"]:
+            assert committed_stroke2, "Stroke 2 preview was removed before Stroke 2 committed"
+    assert seen_stroke2_preview and committed_stroke2
+
+    guest_committed_ids = [
+        ev["id"] for frame in guest_recv if frame["type"] == "state"
+        for ev in frame["state"].get("events", []) if ev["id"] in {op["id"] for op in sent_ops}
+    ]
+    assert len(guest_committed_ids) == 5 and len(set(guest_committed_ids)) == 5
+
+    server_objects = state(teacher, board)["objects"]
+    by_id = {item["id"]: item["value"] for item in server_objects}
+    assert set(expected_ids) <= set(by_id)
+    assert len(by_id[expected_ids[3]]["points"]) == 1  # single-point dot
+    assert by_id[expected_ids[4]]["points"][-1][0] >= 420  # full path of mid-stroke release
+    assert len(server_objects) == 7  # 5 blue teacher + 1 moved red guest + 1 green guest
+    assert any(p[1] > 240 for p in by_id[mover_id]["points"])
+
+    # Phase 2: Capture recovery, stale lostpointercapture with reused pointerId, pointercancel dot, coalesced events.
+    teacher_sent.clear()
+    teacher.evaluate("""() => {
+        const canvas = document.getElementById("canvas");
+        const rect = canvas.getBoundingClientRect();
+        const send = (type, pointerId, x, y, extra = {}) => {
+            const ev = new PointerEvent(type, {
+                pointerId, pointerType: "pen", button: type === "pointermove" ? -1 : 0,
+                buttons: type === "pointerup" ? 0 : 1, clientX: rect.left + x, clientY: rect.top + y, ...extra,
+            });
+            if (extra.coalesced) {
+                ev.getCoalescedEvents = () => extra.coalesced.map(([cx, cy]) => new PointerEvent("pointermove", {
+                    pointerId, pointerType: "pen", button: -1, buttons: 1,
+                    clientX: rect.left + cx, clientY: rect.top + cy,
+                }));
+            }
+            canvas.dispatchEvent(ev);
+        };
+        const prevCapture = canvas.setPointerCapture;
+        const prevHas = canvas.hasPointerCapture;
+        // Contact 1 & 2 reuse pointerId=77 with a stale lostpointercapture right after contact 2 captures.
+        const captured = new Set();
+        canvas.setPointerCapture = (id) => { captured.add(id); };
+        canvas.hasPointerCapture = (id) => captured.has(id);
+        try {
+            send("pointerdown", 77, 300, 330);
+            send("pointermove", 77, 350, 330, { coalesced: [[320, 330], [340, 330]] });
+            send("pointerup", 77, 360, 330);
+            captured.delete(77);
+            send("pointerdown", 77, 300, 360);
+            send("lostpointercapture", 77, 300, 360);  // stale: hasPointerCapture(77) is true
+            send("pointermove", 77, 360, 360, { buttons: 0, pressure: 0 });
+            send("pointerup", 77, 400, 360);
+            captured.delete(77);
+            // Contact 3: capture rejected + pointercancel dot.
+            canvas.setPointerCapture = () => { throw new DOMException("Inactive", "NotFoundError"); };
+            send("pointerdown", 78, 300, 390);
+            send("pointercancel", 78, 300, 390);
+        } finally {
+            canvas.setPointerCapture = prevCapture;
+            canvas.hasPointerCapture = prevHas;
+        }
+    }""")
+    saved(teacher)
+    phase2_ops = [f["data"] for f in teacher_sent if f["type"] == "operation"]
+    assert len(phase2_ops) == 3, phase2_ops
+    assert len(phase2_ops[0]["value"]["points"]) == 5  # down + 2 coalesced + move tail + up
+    assert phase2_ops[1]["value"]["points"][-1][0] >= 395  # not truncated by stale lostpointercapture
+    assert len(phase2_ops[2]["value"]["points"]) == 1  # cancelled single-point dot
+
+    # Phase 3: Delayed IndexedDB enqueue, both ack/event orders, disconnect before ack + stale reply + reload parity.
+    sync_board = open_temp_board("Очередь и переподключение")
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    teacher.get_by_label("Толщина пера").select_option("8")
+    guest.get_by_role("button", name="Перо", exact=True).click()
+    guest.get_by_role("button", name="Зелёный", exact=True).click()
+    guest.get_by_label("Толщина пера").select_option("8")
+
+    # 3a: Delayed IndexedDB enqueue while drawing two consecutive strokes and receiving a collaborator stroke.
+    teacher.evaluate("""() => {
+        const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete");
+        window.__origIdbOnComplete = desc;
+        let remaining = 2;
+        Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
+            configurable: true,
+            get() { return desc.get.call(this); },
+            set(fn) {
+                if (remaining > 0 && this.mode === "readwrite" && this.objectStoreNames.contains("queue")
+                    && !this.objectStoreNames.contains("boards")) {
+                    remaining--;
+                    return desc.set.call(this, (ev) => setTimeout(() => fn.call(this, ev), 220));
+                }
+                return desc.set.call(this, fn);
+            },
+        });
+    }""")
+    draw_stylus_path(cdp, teacher, [(300, 180), (390, 180)])
+    draw_stylus_path(cdp, teacher, [(300, 220), (390, 220)])
+    draw(guest, (720, 180), (810, 180))
+    sample_layer_pixel(teacher, "canvas", (345, 180), "#275fe5", present=True)
+    sample_layer_pixel(teacher, "canvas", (345, 220), "#275fe5", present=True)
+    saved(teacher)
+    saved(guest)
+    teacher.evaluate("""() => {
+        if (window.__origIdbOnComplete) Object.defineProperty(IDBTransaction.prototype, "oncomplete", window.__origIdbOnComplete);
+    }""")
+    verify(teacher, sync_board, lambda data: len(data["objects"]) == 3)
+
+    # 3a2: Reload while the first IndexedDB completion callback is still delayed — both strokes must survive.
+    teacher_context.set_offline(True)
+    teacher.evaluate("""() => {
+        const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete");
+        window.__origIdbOnComplete2 = desc;
+        let held = false;
+        Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
+            configurable: true,
+            get() { return desc.get.call(this); },
+            set(fn) {
+                if (!held && this.mode === "readwrite" && this.objectStoreNames.contains("queue")
+                    && !this.objectStoreNames.contains("boards")) {
+                    held = true;
+                    return desc.set.call(this, (ev) => setTimeout(() => fn.call(this, ev), 5000));
+                }
+                return desc.set.call(this, fn);
+            },
+        });
+    }""")
+    draw_stylus_path(cdp, teacher, [(300, 140), (390, 140)])
+    draw_stylus_path(cdp, teacher, [(300, 160), (390, 160)])
+    sample_layer_pixel(teacher, "canvas", (345, 140), "#275fe5", present=True)
+    sample_layer_pixel(teacher, "canvas", (345, 160), "#275fe5", present=True)
+    # Give IndexedDB a brief moment to commit both already-submitted transactions before reloading,
+    # well before the 5000ms delayed JS oncomplete callback for the first stroke would fire.
+    teacher.wait_for_timeout(120)
+    teacher.reload(wait_until="domcontentloaded")
+    teacher_context.set_offline(False)
+    expect(teacher.locator("#workspace")).to_be_visible(timeout=15000)
+    saved(teacher)
+    verify(teacher, sync_board, lambda data: len(data["objects"]) == 5)
+    sample_layer_pixel(teacher, "canvas", (345, 140), "#275fe5", present=True)
+    sample_layer_pixel(teacher, "canvas", (345, 160), "#275fe5", present=True)
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    teacher.get_by_label("Толщина пера").select_option("8")
+
+    # 3b: Both ack/event orders (state before ack, then ack before state).
+    async def state_before_ack(self, message):
+        if message["type"] == "ack" and (self.actor or "").startswith("teacher:"):
+            await asyncio.sleep(0.18)
+        return await original_send(self, message)
+
+    teacher_recv.clear()
+    with patch.object(LiveBoard, "send_json", state_before_ack):
+        draw_stylus_path(cdp, teacher, [(300, 260), (390, 260)])
+        saved(teacher)
+    order_a = [f["type"] for f in teacher_recv if f["type"] == "ack" or (f["type"] == "state" and f["state"].get("events"))]
+    assert order_a[:2] == ["state", "ack"], order_a
+
+    async def ack_before_state(self, message):
+        if message["type"] == "state" and (self.actor or "").startswith("teacher:") and message["state"].get("events"):
+            await asyncio.sleep(0.18)
+        return await original_send(self, message)
+
+    teacher_recv.clear()
+    with patch.object(LiveBoard, "send_json", ack_before_state):
+        draw_stylus_path(cdp, teacher, [(300, 300), (390, 300)])
+        saved(teacher)
+        for _ in range(40):
+            if any(f["type"] == "state" and f["state"].get("events") for f in teacher_recv):
+                break
+            teacher.wait_for_timeout(50)
+    order_b = [f["type"] for f in teacher_recv if f["type"] == "ack" or (f["type"] == "state" and f["state"].get("events"))]
+    assert order_b[:2] == ["ack", "state"], order_b
+
+    # 3c: Disconnect before ack -> collaborator edits committed stroke -> teacher draws pending stroke offline,
+    # reloads with durable queue, reconnects -> replay preserves actor/IDs, collaborator revision survives stale reply,
+    # pending ink survives snapshot replacement, and IndexedDB drains cleanly.
+    dropped = threading.Event()
+
+    async def drop_teacher_ack(self, message):
+        if message["type"] == "ack" and (self.actor or "").startswith("teacher:") and not dropped.is_set():
+            dropped.set()
+            raise Disconnected()
+        return await original_send(self, message)
+
+    with patch.object(LiveBoard, "send_json", drop_teacher_ack):
+        draw_stylus_path(cdp, teacher, [(300, 360), (410, 360)])
+        assert dropped.wait(5), "Server did not drop socket before ack"
+        teacher_context.set_offline(True)
+    expect(teacher.locator("#status")).to_have_text(re.compile("^(Офлайн|Нет связи) · 1$"), timeout=7000)
+    queued_before = queued_entries(teacher, sync_board)
+    assert len(queued_before) == 1
+    orig_actor = queued_before[0]["actor"]
+    orig_op_id = queued_before[0]["op"]["id"]
+    orig_obj_id = queued_before[0]["op"]["object"]
+
+    # Collaborator already received the committed stroke and moves it +80px down.
+    pixel(guest, (355, 360), "#275fe5")
+    guest.get_by_role("button", name="Выбор", exact=True).click()
+    draw(guest, (355, 360), (355, 440))
+    saved(guest)
+    verify(guest, sync_board, lambda data: any(
+        item["id"] == orig_obj_id and item["revision"] != orig_op_id
+        and all(p[1] > 420 for p in item["value"]["points"]) for item in data["objects"]
+    ))
+
+    # Draw a second stroke offline, reload teacher with durable pending writes, then reconnect.
+    draw_stylus_path(cdp, teacher, [(300, 500), (410, 500)])
+    queued_ops(teacher, sync_board, 2)
+    pending_obj_id = queued_entries(teacher, sync_board)[1]["op"]["object"]
+    teacher.reload(wait_until="domcontentloaded")
+    expect(teacher.locator("#status")).to_have_text("Офлайн · 2", timeout=10000)
+    pixel(teacher, (355, 500), "#275fe5")
+
+    teacher_sent.clear()
+    teacher_context.set_offline(False)
+    saved(teacher)
+    saved(guest)
+    queued_ops(teacher, sync_board, 0)
+
+    replayed = [f for f in teacher_sent if f["type"] == "operation" and f["data"]["id"] == orig_op_id]
+    assert len(replayed) == 1, replayed
+    assert replayed[0]["client"] == orig_actor
+    assert replayed[0]["data"]["object"] == orig_obj_id
+
+    # Verify collaborator's newer revision survived the stale replay AND pending offline stroke survived snapshot replacement.
+    final_server = state(teacher, sync_board)["objects"]
+    final_by_id = {item["id"]: item for item in final_server}
+    assert final_by_id[orig_obj_id]["revision"] != orig_op_id
+    assert all(p[1] > 420 for p in final_by_id[orig_obj_id]["value"]["points"])
+    assert pending_obj_id in final_by_id
+    assert len(final_server) == 9
+
+    # Reload BOTH clients and assert identical WebSocket snapshots and rendered ink across server, teacher, and guest.
+    teacher_recv.clear()
+    guest_recv.clear()
+    teacher.reload()
+    guest.reload()
+    saved(teacher)
+    saved(guest)
+    teacher_ws_objs = next(f["state"]["objects"] for f in teacher_recv if f["type"] == "state" and "objects" in f["state"])
+    guest_ws_objs = next(f["state"]["objects"] for f in guest_recv if f["type"] == "state" and "objects" in f["state"])
+    assert teacher_ws_objs == guest_ws_objs == final_server
+    expected_pixels = [
+        ((345, 140), "#275fe5", True),
+        ((345, 160), "#275fe5", True),
+        ((345, 180), "#275fe5", True),
+        ((345, 220), "#275fe5", True),
+        ((765, 180), "#14795c", True),
+        ((345, 260), "#275fe5", True),
+        ((345, 300), "#275fe5", True),
+        ((355, 360), "#275fe5", False),
+        ((355, 440), "#275fe5", True),
+        ((355, 500), "#275fe5", True),
+    ]
+    for point, color, present in expected_pixels:
+        pixel(teacher, point, color, present=present)
+        pixel(guest, point, color, present=present)
+
+    # Phase 4: Revoking a guest invite cancels/serializes pending IndexedDB snapshot saves so revoked cache stays deleted.
+    revoke_board = open_temp_board("Отзыв кэша")
+
+    def guest_cached_count(board_id):
+        return guest.evaluate(
+            """async (boardId) => {
+                const db = await new Promise((resolve) => {
+                    const r = indexedDB.open("online-desk", 2);
+                    r.onsuccess = () => resolve(r.result);
+                });
+                return new Promise((resolve) => {
+                    const r = db.transaction("boards").objectStore("boards").getAllKeys();
+                    r.onsuccess = () => {
+                        db.close();
+                        resolve(r.result.filter((key) => String(key).startsWith(boardId + ":")).length);
+                    };
+                });
+            }""",
+            board_id,
+        )
+
+    guest.wait_for_function(
+        """async (boardId) => {
+            const db = await new Promise((resolve) => {
+                const r = indexedDB.open("online-desk", 2);
+                r.onsuccess = () => resolve(r.result);
+            });
+            return new Promise((resolve) => {
+                const r = db.transaction("boards").objectStore("boards").getAllKeys();
+                r.onsuccess = () => {
+                    db.close();
+                    resolve(r.result.some((key) => String(key).startsWith(boardId + ":")));
+                };
+            });
+        }""",
+        arg=revoke_board,
+        timeout=7000,
+    )
+    guest.evaluate("""() => {
+        const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete");
+        window.__origBoardOnComplete = desc;
+        window.__heldBoardComplete = null;
+        let armed = true;
+        Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
+            configurable: true,
+            get() { return desc.get.call(this); },
+            set(fn) {
+                if (armed && this.mode === "readwrite" && this.objectStoreNames.contains("boards")) {
+                    armed = false;
+                    return desc.set.call(this, (ev) => {
+                        window.__heldBoardComplete = () => fn.call(this, ev);
+                    });
+                }
+                return desc.set.call(this, fn);
+            },
+        });
+    }""")
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    teacher.get_by_label("Толщина пера").select_option("8")
+    draw_stylus_path(cdp, teacher, [(300, 180), (390, 180)])
+    saved(teacher)
+    pixel(guest, (345, 180), "#275fe5")
+    guest.wait_for_function("() => typeof window.__heldBoardComplete === 'function'", timeout=6000)
+
+    # Queue a second cache save while the first completion callback is still held.
+    draw_stylus_path(cdp, teacher, [(300, 220), (390, 220)])
+    saved(teacher)
+    pixel(guest, (345, 220), "#275fe5")
+    guest.wait_for_timeout(1750)
+
+    # Rotate the invite to deny guest access, verify cache count drops to 0 and stays 0 after releasing the callback.
+    teacher.get_by_role("button", name="Ссылка ученику").click()
+    teacher.get_by_role("button", name="Заменить ссылку").click()
+    teacher.get_by_role("button", name="Отключить старую ссылку").click()
+    expect(teacher.locator("#invite-feedback")).to_have_text("Ссылка заменена.")
+    expect(guest.locator("#entrance-title")).to_have_text("Доска недоступна")
+    for _ in range(40):
+        if guest_cached_count(revoke_board) == 0:
+            break
+        guest.wait_for_timeout(50)
+    assert guest_cached_count(revoke_board) == 0
+
+    guest.evaluate("""() => {
+        if (window.__origBoardOnComplete) {
+            Object.defineProperty(IDBTransaction.prototype, "oncomplete", window.__origBoardOnComplete);
+        }
+        const release = window.__heldBoardComplete;
+        window.__heldBoardComplete = null;
+        if (release) release();
+    }""")
+    guest.wait_for_timeout(300)
+    assert guest_cached_count(revoke_board) == 0
+
+    assert not errors, errors
+    teacher_context.close()
+    guest_context.close()
+
+
 def main():
     with tempfile.TemporaryDirectory() as temporary, serve(Path(temporary) / "desk.sqlite3", PASSWORD) as url, sync_playwright() as p:
         browser = p.chromium.launch(channel=os.environ.get("DESK_TEST_CHANNEL") or None)
@@ -644,7 +1229,8 @@ def main():
         assert not errors, errors
         check_navigation_gestures(browser, url)
         check_offline_undo_redo_follow_up(browser, url)
-        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, link rotation")
+        check_stylus_sync_resilience(browser, url)
+        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, stylus sync resilience, link rotation")
         browser.close()
 
 

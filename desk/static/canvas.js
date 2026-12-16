@@ -423,14 +423,22 @@ export class BoardCanvas {
       const ctx = this.ctx;
       this.resetLayer(ctx);
       this.drawBackground(ctx, this.widthPx, this.height, this.camera);
+      ctx.save();
       ctx.translate(x, y);
       ctx.scale(scale, scale);
       this.drawScene(ctx, padded);
+      ctx.restore();
       this.pruneImages(viewport);
-    } else {
+    } else if (this.sceneAdditions.length) {
+      const ctx = this.ctx;
+      ctx.save();
+      ctx.setTransform(this.ratio, 0, 0, this.ratio, 0, 0);
+      ctx.translate(x, y);
+      ctx.scale(scale, scale);
       for (const value of this.sceneAdditions) {
-        if (boxesIntersect(padded, this.bounds(value))) this.paint(this.ctx, value);
+        if (boxesIntersect(padded, this.bounds(value))) this.paint(ctx, value);
       }
+      ctx.restore();
     }
     if (sceneDirty || this.sceneAdditions.length) {
       if (this.minimap && !this.minimap.hidden) this.drawMinimap(viewport);
@@ -1183,7 +1191,10 @@ export class BoardCanvas {
       this.callbacks.preview?.(drag.id, drag.value);
     } else if (drag.kind === "stroke") {
       const events = event.getCoalescedEvents?.();
-      for (const sample of events?.length ? events : [event]) this.append(drag, this.world(this.screen(sample)));
+      if (events?.length) {
+        for (const sample of events) this.append(drag, this.world(this.screen(sample)));
+      }
+      this.append(drag, this.world(this.screen(event)));
       this.callbacks.preview?.(drag.id, drag.value);
     } else if (drag.kind === "eraser") {
       const w = this.world(point);
@@ -1243,8 +1254,8 @@ export class BoardCanvas {
     } else if (drag.kind === "pan" && drag.image) {
       this.select([drag.image]);
     } else if (drag.kind === "shape") {
-      this.callbacks.clearPreview?.(drag.id, false);
       if (distance([drag.value.x1, drag.value.y1], [drag.value.x2, drag.value.y2]) * this.camera.scale >= 3) {
+        this.callbacks.clearPreview?.(drag.id, false);
         this.callbacks.put?.(drag.id, null, drag.value);
       } else {
         this.callbacks.clearPreview?.(drag.id, true);
@@ -1319,6 +1330,7 @@ export class BoardCanvas {
   }
 
   lostCapture(event) {
+    if (this.canvas.hasPointerCapture?.(event.pointerId)) return;
     if (this.activePenId === event.pointerId) {
       // Continue accepting pen moves and its actual pointerup after Safari drops capture.
       this.penCaptureLost = true;

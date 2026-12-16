@@ -1,4 +1,5 @@
 let database;
+let resolvedDb;
 
 function openStorage() {
   if (!database) {
@@ -12,21 +13,24 @@ function openStorage() {
         }
         request.result.createObjectStore("assets");
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        resolvedDb = request.result;
+        resolve(resolvedDb);
+      };
       request.onerror = () => reject(request.error);
     });
   }
   return database;
 }
 
-async function transaction(store, mode, action) {
-  const db = await openStorage();
-  return new Promise((resolve, reject) => {
+function transaction(store, mode, action) {
+  const run = (db) => new Promise((resolve, reject) => {
     const tx = db.transaction(store, mode);
     const request = action(tx.objectStore(store));
     tx.oncomplete = () => resolve(request.result);
-    tx.onabort = tx.onerror = () => reject(tx.error);
+    tx.onabort = tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
+  return resolvedDb ? run(resolvedDb) : openStorage().then(run);
 }
 
 export const snapshot = (board) => transaction("boards", "readonly", (store) => store.get(board));
@@ -38,7 +42,7 @@ export async function saveSnapshot(board, state, confirmed) {
     tx.objectStore("boards").put(state, board);
     for (const index of confirmed) tx.objectStore("queue").delete(index);
     tx.oncomplete = resolve;
-    tx.onabort = tx.onerror = () => reject(tx.error);
+    tx.onabort = tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 export const forgetSnapshot = (board) => transaction("boards", "readwrite", (store) => store.delete(board));

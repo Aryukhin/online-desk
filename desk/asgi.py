@@ -14,6 +14,7 @@ from .web import create_app
 
 BOARD_SOCKET = re.compile(r"/api/boards/([^/]+)/ws")
 MAX_FRAME = 1_600_000
+OUTBOX_LIMIT = 128
 
 
 class Disconnected(Exception):
@@ -34,6 +35,7 @@ class LiveBoard:
         self.previews = {}
         self.last_live = None
         self.send_lock = asyncio.Lock()
+        self.outbox = asyncio.Queue(maxsize=OUTBOX_LIMIT)
 
     async def read(self):
         message = await self.receive()
@@ -103,13 +105,18 @@ class LiveBoard:
             if more:
                 self.changed.set()
 
+    async def write_loop(self):
+        while True:
+            message = await self.outbox.get()
+            await self.send_json(message)
+
     async def read_loop(self):
         while True:
             message = await self.read()
             kind = message.get("type")
             if kind == "ping":
                 await asyncio.to_thread(self.web.socket_ping, self.credentials, self.board, self.connection)
-                await self.send_json({"type": "pong"})
+                await self.outbox.put({"type": "pong"})
                 continue
             require(kind in ("operation", "preview", "presence"))
             payload, reply = message.get("data"), message.get("reply")
@@ -127,19 +134,23 @@ class LiveBoard:
             except ApiError as error:
                 if error.status in (401, 403, 404, 408) or reply is None:
                     raise
-                await self.send_json({
+                await self.outbox.put({
                     "type": "ack", "reply": reply, "status": error.status, "message": str(error),
                 })
             else:
                 if reply is not None:
-                    await self.send_json({"type": "ack", "reply": reply, "result": result})
+                    await self.outbox.put({"type": "ack", "reply": reply, "result": result})
                 if "preview_reset" in result:
-                    await self.send_json({"type": "preview_reset", "id": result["preview_reset"]})
+                    await self.outbox.put({"type": "preview_reset", "id": result["preview_reset"]})
 
     async def run(self):
         await self.join()
         self.changed.set()
-        tasks = [asyncio.create_task(self.read_loop()), asyncio.create_task(self.publish())]
+        tasks = [
+            asyncio.create_task(self.read_loop()),
+            asyncio.create_task(self.write_loop()),
+            asyncio.create_task(self.publish()),
+        ]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:

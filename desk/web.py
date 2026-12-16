@@ -23,10 +23,12 @@ from .store import SESSION_AGE, Store, digest, encode
 STATIC = Path(__file__).with_name("static")
 SESSION = "desk_session"
 LIVE_WINDOW = 3
+PREVIEW_WINDOW = 15
 LASER_WINDOW = 2
 FOLLOW_WINDOW = 15
 PARTICIPANT_WINDOW = 60
 EVENT_BATCH = 200
+MAX_PREVIEWS_PER_ACTOR = 64
 
 
 def number(value, lower=-1e7, upper=1e7):
@@ -370,10 +372,23 @@ class App:
                         if sub.get("value"):
                             sub["value"] = canonical_image(db, board_id, sub["value"])
                     result = self.store.apply(db, board_id, actor, op)
-                    preview = self.previews.get(key)
-                    if preview and preview["id"] == op.get("object"):
-                        del self.previews[key]
+                    live_actor = self.live_actor(connection_actor or actor, connection)
+                    removed_preview = False
+                    for sub in op.get("ops", [op]):
+                        object_id = sub.get("object")
+                        if not object_id:
+                            continue
+                        if self.previews.pop((board_id, live_actor, object_id), None) is not None:
+                            removed_preview = True
+                        if result.get("status") == "applied":
+                            for pkey in [k for k in self.previews if k[0] == board_id and k[2] == object_id]:
+                                del self.previews[pkey]
+                                removed_preview = True
+                    if removed_preview:
                         self.live_seq += 1
+                    for pkey, preview_item in self.previews.items():
+                        if pkey[0] == board_id and pkey[1] == live_actor:
+                            preview_item["until"] = max(preview_item["until"], now + PREVIEW_WINDOW)
                 elif action == "presence":
                     role = "teacher" if actor.startswith("teacher:") else "guest"
                     if "cursor" in payload:
@@ -423,27 +438,31 @@ class App:
     def update_preview(self, db, key, payload, now):
         object_id = payload.get("id")
         require(is_uuid(object_id))
-        previous = self.previews.get(key)
+        pkey = (key[0], key[1], object_id)
+        previous = self.previews.get(pkey)
         if "offset" in payload:
             offset, points = payload["offset"], payload.get("points")
             require(type(offset) is int and 1 <= offset < 6000)
             require(isinstance(points, list) and 1 <= len(points) <= 6000 - offset)
             require(all(isinstance(p, list) and len(p) == 2 and all(number(n) for n in p) for p in points))
-            if (not previous or previous["id"] != object_id or previous["until"] <= now
+            if (not previous or previous["until"] <= now
                     or previous["value"]["type"] != "stroke" or len(previous["value"]["points"]) != offset):
                 return {"preview_reset": object_id}
             value = {**previous["value"], "points": previous["value"]["points"] + points}
-            self.previews[key] = {**previous, "value": value, "until": now + LIVE_WINDOW}
+            self.previews[pkey] = {**previous, "value": value, "until": now + PREVIEW_WINDOW}
         else:
             item = payload.get("item", payload.get("stroke"))
             if item is None:
-                if previous and previous["id"] == object_id:
-                    del self.previews[key]
+                self.previews.pop(pkey, None)
             else:
                 value = board_object(item, preview=True)
                 if not db.execute("SELECT 1 FROM objects WHERE board=? AND id=?", (key[0], object_id)).fetchone():
-                    self.previews[key] = {
-                        "id": object_id, "value": value, "until": now + LIVE_WINDOW, "revision": self.live_seq + 1,
+                    if pkey not in self.previews:
+                        actor_keys = [k for k in self.previews if k[0] == key[0] and k[1] == key[1]]
+                        while len(actor_keys) >= MAX_PREVIEWS_PER_ACTOR:
+                            del self.previews[actor_keys.pop(0)]
+                    self.previews[pkey] = {
+                        "id": object_id, "value": value, "until": now + PREVIEW_WINDOW, "revision": self.live_seq + 1,
                     }
         self.live_seq += 1
         return {}
@@ -532,7 +551,9 @@ class App:
             return [item for (bid, author), item in bucket.items() if bid == board_id and author not in own]
 
         previews = []
-        for item in visible(self.previews):
+        for (bid, author, _), item in self.previews.items():
+            if bid != board_id or author in own:
+                continue
             preview = {"id": item["id"], "value": item["value"]}
             if connection:
                 preview["revision"] = item["revision"]
@@ -588,8 +609,11 @@ class App:
 
     def socket_leave(self, board_id, actor, connection):
         with self.signal:
-            key = (board_id, self.live_actor(actor, connection))
-            for bucket in (self.previews, self.cursors, self.lasers):
+            live = self.live_actor(actor, connection)
+            key = (board_id, live)
+            for pkey in [k for k in self.previews if k[0] == board_id and k[1] == live]:
+                del self.previews[pkey]
+            for bucket in (self.cursors, self.lasers):
                 bucket.pop(key, None)
             self.connections.pop((board_id, actor, connection), None)
             self.live_seq += 1
