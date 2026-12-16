@@ -23,7 +23,7 @@ function drawing(viewBox, path, className) {
   return svg;
 }
 
-function step(topic, index, last, animate, open) {
+function step(topic, index, last, animate, open, advice, summary) {
   const row = element("li", "plan-step " + topic.status);
   if (!last) {
     row.append(drawing("0 0 100 100", "M0 0 C0 48 100 52 100 100", "plan-trail"));
@@ -40,17 +40,124 @@ function step(topic, index, last, animate, open) {
     if (animate) disk.classList.add("newly-done");
   }
   const copy = element("span", "plan-copy");
-  copy.append(element("span", "plan-label", statusText[topic.status]),
+  const label = statusText[topic.status] + (advice ? " · " + advice : "");
+  copy.append(element("span", "plan-label", label),
     element("strong", "plan-title", topic.title));
-  if (topic.description) copy.append(element("span", "plan-summary", topic.description));
+  const brief = summary || topic.description;
+  if (brief) copy.append(element("span", "plan-summary", brief));
   button.append(disk, copy);
   button.onclick = () => open(index);
   row.append(button);
   return row;
 }
 
+function linkified(container, text) {
+  for (const part of text.split(/(https?:\/\/[^\s]+)/g)) {
+    if (/^https?:\/\//.test(part)) {
+      const link = element("a", "", part);
+      link.href = part;
+      link.target = "_blank";
+      link.rel = "noopener";
+      container.append(link);
+    } else {
+      container.append(part);
+    }
+  }
+}
+
+function lessonSection(heading, ...children) {
+  const section = element("section", "lesson-section");
+  section.append(element("h3", "", heading), ...children);
+  return section;
+}
+
+function renderLesson(container, lesson, note) {
+  container.replaceChildren();
+  if (!lesson) {
+    const plain = element("p", "lesson-plain");
+    linkified(plain, note || "");
+    container.append(plain);
+    return;
+  }
+  const body = element("div", "lesson-body");
+  if (lesson.why) {
+    const why = element("div", "lesson-callout lesson-why");
+    why.append(element("strong", "", "Зачем это в ML и CV"), element("p", "", lesson.why));
+    body.append(why);
+  }
+  if (lesson.intuition) {
+    body.append(lessonSection("Интуиция", element("p", "", lesson.intuition)));
+  }
+  if (lesson.formulas?.length) {
+    const list = element("div", "lesson-formulas");
+    for (const item of lesson.formulas) {
+      const card = element("div", "lesson-formula");
+      card.append(element("code", "lesson-expr", item.expr));
+      if (item.note) card.append(element("small", "", item.note));
+      list.append(card);
+    }
+    body.append(lessonSection("Ключевые формулы", list));
+  }
+  if (lesson.example) {
+    const steps = element("ol", "lesson-steps");
+    for (const line of lesson.example.steps || []) steps.append(element("li", "", line));
+    const items = [element("p", "lesson-task", lesson.example.task), steps];
+    if (lesson.example.answer) items.push(element("p", "lesson-answer", "Итог: " + lesson.example.answer));
+    body.append(lessonSection("Разбор на примере", ...items));
+  }
+  if (lesson.pitfall) {
+    const warn = element("div", "lesson-callout lesson-pitfall");
+    warn.append(element("strong", "", "Частая ошибка"), element("p", "", lesson.pitfall));
+    body.append(warn);
+  }
+  if (lesson.code) {
+    const pre = element("pre", "lesson-code");
+    pre.append(element("code", "", lesson.code));
+    body.append(lessonSection("В PyTorch", pre));
+  }
+  if (lesson.practice?.length) {
+    const checks = element("div", "lesson-checks");
+    lesson.practice.forEach((item, idx) => {
+      const card = element("div", "lesson-check");
+      card.append(element("p", "lesson-q", (idx + 1) + ". " + item.q));
+      const reveal = element("details", "lesson-reveal");
+      reveal.append(element("summary", "", "Показать разбор и ответ"), element("p", "", item.answer));
+      card.append(reveal);
+      checks.append(card);
+    });
+    body.append(lessonSection("Проверь себя (сначала на бумаге)", checks));
+  }
+  const cleanNote = (note || "").trim();
+  if (cleanNote && cleanNote !== lesson.summary && cleanNote !== lesson.summary + "." && !cleanNote.startsWith("Занятие 1 ·")) {
+    const box = element("div", "lesson-callout lesson-note");
+    box.append(element("strong", "", "Моя заметка"));
+    const p = element("p", "");
+    linkified(p, cleanNote);
+    box.append(p);
+    body.append(box);
+  }
+  if (lesson.notebook || lesson.links?.length) {
+    const footer = element("div", "lesson-links");
+    if (lesson.notebook) {
+      const nb = element("a", "lesson-pill", lesson.notebook + " ↓");
+      nb.href = "/api/teacher/math-ml.ipynb";
+      nb.download = "math-ml.ipynb";
+      footer.append(nb);
+    }
+    for (const item of lesson.links || []) {
+      const link = element("a", "lesson-pill", item.label + " ↗");
+      link.href = item.url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      footer.append(link);
+    }
+    body.append(lessonSection("Практика и источники", footer));
+  }
+  container.append(body);
+}
+
 export function renderPlan(panel, plan, save, finishedId) {
-  const { topics } = plan;
+  const { topics, hints, lessons } = plan;
   const done = topics.filter(item => item.status === "done").length;
   const open = index => topicDialog(panel, plan, save, index);
   const header = element("header", "plan-header");
@@ -89,7 +196,7 @@ export function renderPlan(panel, plan, save, finishedId) {
       sketch.append(disk);
     }
     empty.append(sketch);
-    empty.append(element("p", "", save
+    empty.append(element("p", "", hints ? "Добавь первую тему своего плана." : save
       ? "Начните с первой темы. Ученик увидит её в своём кабинете."
       : "Здесь появятся темы, которые добавит преподаватель."));
     if (save) empty.append(add);
@@ -102,7 +209,7 @@ export function renderPlan(panel, plan, save, finishedId) {
   meter.setAttribute("aria-label", "Пройдено тем");
   const list = element("ol", "plan-path");
   topics.forEach((topic, i) => list.append(step(topic, i, i === topics.length - 1,
-    topic.id === finishedId, open)));
+    topic.id === finishedId, open, hints?.get(topic.id), lessons?.[topic.id]?.summary)));
   panel.append(meter, list);
 }
 
@@ -119,6 +226,10 @@ function topicDialog(panel, plan, save, index) {
   const position = el("topic-position");
   const status = el("topic-status");
   const error = el("topic-error");
+  const personal = Boolean(plan.hints);
+  const edit = el("topic-edit");
+  const details = el("topic-detail");
+  let preview = personal && Boolean(topic);
   let deleting = false;
   let busy = false;
   const heading = save ? (topic ? "Изменить тему" : "Новая тема") : topic.title;
@@ -149,9 +260,33 @@ function topicDialog(panel, plan, save, index) {
       ? "Предыдущая текущая тема вернётся в раздел «Впереди»."
       : status.value !== "current" && !otherCurrent && anotherNext
         ? "Текущей станет первая непройденная тема."
-        : "Название и описание увидит ученик.";
+        : personal ? "Эта тема видна только преподавателю." : "Название и описание увидит ученик.";
   };
   status.onchange();
+  dialog.classList.toggle("personal-topic", personal);
+  edit.hidden = !preview;
+  if (preview) {
+    el("topic-heading").textContent = topic.title;
+    el("topic-fields").hidden = true;
+    details.hidden = false;
+    renderLesson(details, plan.lessons?.[topic.id], topic.description);
+    remove.hidden = true;
+    close.textContent = "Закрыть";
+    submit.hidden = topic.status === "done";
+    submit.textContent = topic.status === "current" ? "Отметить пройденной" : "Сделать текущей";
+    edit.onclick = () => {
+      preview = false;
+      edit.hidden = true;
+      details.hidden = true;
+      remove.hidden = false;
+      submit.hidden = false;
+      submit.textContent = "Сохранить";
+      close.textContent = "Отмена";
+      el("topic-heading").textContent = heading;
+      el("topic-fields").hidden = false;
+      title.focus();
+    };
+  }
   close.onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
   remove.onclick = () => {
@@ -178,6 +313,7 @@ function topicDialog(panel, plan, save, index) {
     }
     const next = topics.filter(item => item !== topic).map(item => ({ ...item }));
     const id = topic?.id || uid();
+    if (preview) status.value = topic.status === "current" ? "done" : "current";
     if (!deleting) {
       if (status.value === "current") {
         for (const item of next) if (item.status === "current") item.status = "next";
@@ -206,5 +342,6 @@ function topicDialog(panel, plan, save, index) {
     }
   };
   dialog.showModal();
-  if (save) title.focus();
+  dialog.scrollTop = 0;
+  if (save && !preview) title.focus();
 }

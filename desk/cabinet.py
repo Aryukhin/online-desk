@@ -1,6 +1,7 @@
 import time
 from urllib.parse import parse_qs
 
+from .learning import profile
 from .plan import read_plan
 from .protocol import is_uuid, require, text_field
 
@@ -93,7 +94,7 @@ def cabinet_data(db, query, student):
         require(is_uuid(scope))
         return {"plan": read_plan(db, scope)}
     if section == "profile":
-        return {}
+        return profile(db) if teacher else {}
     sources = {
         "boards": (BOARDS, "updated DESC,id", "title||' '||COALESCE(student_name,'')"),
         "lessons": (LESSONS, "day DESC,updated DESC,id", "title||' '||day||' '||board_title"),

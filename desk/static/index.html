@@ -18,7 +18,7 @@
         <a data-section="students" href="/students">Ученики</a>
         <a data-section="boards" href="/teacher?section=boards">Мои доски</a>
         <a data-section="homework" href="/teacher?section=homework">Домашние задания</a>
-        <a data-section="profile" href="/teacher?section=profile">Настройки</a>
+        <a data-section="profile" href="/teacher?section=profile">Профиль</a>
       </nav>
       <button id="logout" class="sidebar-exit" type="button">Выйти</button>
     </aside>
@@ -47,7 +47,16 @@
       <div id="teacher-homework-list" class="school-list"></div>
     </section>
     <section id="teacher-profile" class="library" hidden>
-      <header class="library-header"><h1>Настройки</h1></header>
+      <header class="library-header">
+        <div><p class="course-kicker">Личный план преподавателя</p><h1>Математика для ML</h1></div>
+        <div class="course-links">
+          <a href="/api/teacher/plan.pdf" target="_blank" rel="noopener">План в PDF</a>
+          <a href="/api/teacher/math-ml.ipynb" download>Практикум PyTorch ↓</a>
+        </div>
+      </header>
+      <section id="course-tests" aria-label="Диагностика"></section>
+      <section id="course-advice" class="school-panel" aria-live="polite"></section>
+      <section id="teacher-plan" class="study-plan" aria-label="Личный план"></section>
       <section class="school-panel">
         <h2>Аккаунт преподавателя</h2>
         <p>Пароль можно сменить на сервере командой <code>python -m desk password</code>.</p>
@@ -515,6 +524,10 @@
     </form>
     <button id="profile-details-close" type="button" data-close="profile-dialog" hidden>Закрыть</button>
   </dialog>
+  <dialog id="quiz-dialog" aria-labelledby="quiz-title">
+    <header><h2 id="quiz-title"></h2><button type="button" id="quiz-close">Закрыть</button></header>
+    <form id="quiz-form"></form>
+  </dialog>
   <dialog id="topic-dialog" aria-labelledby="topic-heading">
     <form id="topic-editor" class="school-form">
       <h2 id="topic-heading"></h2>
@@ -535,7 +548,8 @@
         </div>
         <p id="topic-hint"></p>
       </div>
-      <p id="topic-detail"></p>
+      <div id="topic-detail"></div>
+      <button type="button" hidden id="topic-edit">Изменить тему</button>
       <p id="topic-error" class="error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button type="button" id="topic-remove">Удалить</button>

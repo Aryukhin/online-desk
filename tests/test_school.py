@@ -93,6 +93,38 @@ class SchoolTests(unittest.TestCase):
         self.student.call("/api/student/phone/start", {"phone": number})
         return self.messages[-1][1].split()[-1]
 
+    def test_teacher_course_is_private_and_keeps_grades_with_plan_edits(self):
+        profile = "/api/students/cabinet?section=profile"
+        write = "/api/teacher/course"
+        data = self.teacher.call(profile)
+        self.assertEqual(len(data["course"]["topics"]), 12)
+        self.assertEqual(set(data["lessons"]), set(data["topicIds"]))
+        self.assertTrue(all(item.get("intuition") and item.get("formulas") and item.get("practice")
+                            for item in data["lessons"].values()))
+        self.assertEqual(data["course"]["results"], {})
+        self.assertNotIn("course", self.student.call("/api/student/cabinet?section=profile"))
+        for path in (profile, "/api/teacher/plan.pdf", "/api/teacher/math-ml.ipynb"):
+            self.assert_http(401, lambda: self.student.call(path))
+        answers = [["7", "3"], ["2", "-1", "Убывает"], ["3", "0,6"], ["8", "10", "64"],
+                   ["-2", "2"], ["1"], ["2/5", "0.8"], ["1", "1"], ["8", "4"],
+                   ["1/2", "1/2", "ln 2", "Потеря та же"], ["4,8"], ["4"]]
+        test = {"revision": 0, "variant": "A", "answers": [
+            {"values": values, "unsure": i == 3} for i, values in enumerate(answers)
+        ]}
+        self.assert_http(401, lambda: self.student.call(write, test))
+        self.assert_http(400, lambda: self.teacher.call(write, dict(test, answers=[])))
+        course = self.teacher.call(write, test)
+        rows = course["results"]["A"]["rows"]
+        self.assertEqual([i for i, row in enumerate(rows) if not row["passed"]], [3])
+        self.assert_http(409, lambda: self.teacher.call(write, test))
+        topics = course["topics"]
+        topics[0]["status"] = "done"
+        updated = self.teacher.call(write, {"revision": 1, "topics": topics})
+        self.assertEqual(updated["topics"][1]["status"], "current")
+        self.assertEqual(updated["results"], course["results"])
+        self.assertEqual(self.teacher.call(profile)["course"], updated)
+        self.assertEqual(self.student.call("/api/student/cabinet?section=plan")["plan"]["topics"], [])
+
     def test_plan_owned_by_student_and_editable_only_by_teacher(self):
         other, outsider = self.register("boris")
         write = f"/api/students/{self.alice}/plan"

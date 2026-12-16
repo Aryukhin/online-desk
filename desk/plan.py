@@ -13,7 +13,7 @@ def read_plan(db, student):
     return {"revision": row["revision"], "topics": json.loads(row["topics"])}
 
 
-def save_plan(db, student, data):
+def validate_plan(data):
     revision, topics = data.get("revision"), data.get("topics")
     require(type(revision) is int and revision >= 0)
     require(isinstance(topics, list) and len(topics) <= MAX_TOPICS, "В плане может быть до 100 тем.")
@@ -36,6 +36,11 @@ def save_plan(db, student, data):
                 item["status"] = "current"
                 break
 
+    return revision, topics
+
+
+def save_plan(db, student, data):
+    revision, topics = validate_plan(data)
     db.execute("BEGIN IMMEDIATE")
     if not db.execute("SELECT 1 FROM students WHERE id=?", (student,)).fetchone():
         raise ApiError(404, "Ученик не найден.")

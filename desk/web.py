@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from .assets import ASSET_ID, IMAGE_SRC, MAX_IMAGE_BYTES, canonical_image, save_image
+from .learning import MATERIALS, update_course
 from .messaging import Messengers
 from .protocol import TOKEN, ApiError, is_uuid, require, text_field
 from .school import School
@@ -225,6 +226,21 @@ class App:
                 origin and origin != f"{scheme}://{request.get('HTTP_HOST', '')}"
             ):
                 raise ApiError(403, "Запрос с другого сайта отклонён.")
+        if path == "/api/teacher/course" and method == "POST":
+            with self.store.connect() as db:
+                self.teacher(db, request)
+                return self.json(update_course(db, self.body(request)))
+        if method == "GET" and path in ("/api/teacher/plan.pdf", "/api/teacher/math-ml.ipynb"):
+            with self.store.connect() as db:
+                self.teacher(db, request)
+            name = path.rsplit("/", 1)[1]
+            headers = [("Cache-Control", "private, no-store")]
+            if name.endswith(".pdf"):
+                headers.append(("Content-Type", "application/pdf"))
+            else:
+                headers.extend([("Content-Type", "application/x-ipynb+json"),
+                                ("Content-Disposition", 'attachment; filename="math-ml.ipynb"')])
+            return 200, headers, (MATERIALS / name).read_bytes()
         if path == "/api/student" or path == "/api/students" or path.startswith(("/api/student/", "/api/students/")):
             return self.school.route(request, method, path)
         if path == "/api/login" and method == "POST":
@@ -626,6 +642,7 @@ class App:
             "/canvas.js": ("canvas.js", "text/javascript"),
             "/storage.js": ("storage.js", "text/javascript"),
             "/homework-files.js": ("homework-files.js", "text/javascript"),
+            "/learning.js": ("learning.js", "text/javascript"),
             "/plan.js": ("plan.js", "text/javascript"),
             "/school.js": ("school.js", "text/javascript"),
             "/socket.js": ("socket.js", "text/javascript"),

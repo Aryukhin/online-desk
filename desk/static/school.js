@@ -1,4 +1,5 @@
 import { setupHomeworkFiles } from "./homework-files.js";
+import { showCourse } from "./learning.js";
 import { renderPlan } from "./plan.js";
 import { uid } from "./canvas.js";
 
@@ -339,7 +340,9 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     try {
       const data = await cabinet(true, section, filterValues());
       showTeacher(section);
-      if (section === "today") {
+      if (section === "profile") {
+        showCourse(data, api);
+      } else if (section === "today") {
         recentPanel("teacher-recent", data.recent, true);
         rows("teacher-upcoming", upcomingRows(data, true, teacherFiles), "Нет актуальных заданий.");
         rows("teacher-resets", data.resets.map(student => {
