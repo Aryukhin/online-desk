@@ -169,10 +169,12 @@ class SchoolTests(unittest.TestCase):
             before.backup(db)
             db.execute("DROP TABLE homework_files")
             db.execute("DROP TABLE homework_attempts")
+            db.execute("ALTER TABLE homework DROP COLUMN revision")
             db.execute("ALTER TABLE students DROP COLUMN archived")
             db.execute("DROP TABLE study_plans")
             db.execute("PRAGMA user_version=6")
         with Store(old).connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], DATABASE_VERSION)
             self.assertEqual(db.execute("SELECT count(*) FROM study_plans").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT student FROM board_students WHERE board=?", (self.board,)).fetchone()[0],
                              self.alice)
@@ -270,7 +272,9 @@ class SchoolTests(unittest.TestCase):
         self.assertIn(b"/Count 1", download(self.teacher, teacher + export))
         self.assert_http(404, lambda: download(self.teacher, teacher.replace(task, other_task) + export))
 
-        self.teacher.call(teacher + "?review", {"attempt": attempt, "status": "returned", "comment": "Ещё раз"})
+        self.teacher.call(teacher + "?review", {
+            "attempt": attempt, "status": "returned", "comment": "Ещё раз", "revision": self.teacher.call(teacher)["revision"],
+        })
         next_attempt = identity()
         for number in range(1, 6):
             upload_file(next_attempt, f"Документ {number}.pdf", b"%PDF-1.5\n%%EOF\n")
@@ -319,10 +323,14 @@ class SchoolTests(unittest.TestCase):
         self.bind()
         self.student.call("/api/student/phone/confirm", {"code": self.messages[-1][1].split()[-1]})
         self.assertEqual(send_reminders(Store(self.database), lambda *args: self.messages.append(args)), 0)
-        self.teacher.call(teacher + "?review", {"attempt": attempt, "status": "returned", "comment": "Проверьте знак"})
+        self.teacher.call(teacher + "?review", {
+            "attempt": attempt, "status": "returned", "comment": "Проверьте знак", "revision": self.teacher.call(teacher)["revision"],
+        })
         next_attempt = identity()
         self.student.call(student + "?submit", {"attempt": next_attempt, "comment": "Исправлено"})
-        self.teacher.call(teacher + "?review", {"attempt": next_attempt, "status": "accepted"})
+        self.teacher.call(teacher + "?review", {
+            "attempt": next_attempt, "status": "accepted", "revision": self.teacher.call(teacher)["revision"],
+        })
         status = self.student.call(student)
         self.assertEqual([a["status"] for a in status["attempts"]], ["returned", "accepted"])
         self.assertTrue(status["completed"])
@@ -602,6 +610,350 @@ class SchoolTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], DATABASE_VERSION)
             self.assertNotIn("base64", db.execute("SELECT after FROM operations").fetchone()[0])
             self.assertEqual(db.execute("SELECT count(*) FROM board_assets").fetchone()[0], 1)
+
+    def test_homework_status_transitions_permissions_history_and_reminders(self):
+        now = int(time.time())
+        due = now + 7200
+        task = self.task(due, "Решить систему уравнений")
+        teacher_files = f"/api/students/homework/{task}/files"
+        student_files = f"/api/student/homework/{task}/files"
+        other, outsider = self.register("boris")
+        pdf = b"%PDF-1.5\n%%EOF\n"
+
+        def photo_bytes(color):
+            buf = BytesIO()
+            with Image.new("RGB", (40, 30), color) as img:
+                img.save(buf, "PNG")
+            return buf.getvalue()
+
+        def upload(client, endpoint, name, content, submission=None):
+            headers = {"X-Desk-File-Name": quote(name)}
+            if submission:
+                headers["X-Desk-Attempt"] = submission
+            with client.http.open(Request(self.base + endpoint + "?upload", data=content, headers=headers)) as reply:
+                return json.load(reply)
+
+        # 1. No-submission transitions (assigned <-> accepted) and metadata exposure
+        meta = self.teacher.call(teacher_files)
+        self.assertEqual(meta["status"], "assigned")
+        self.assertEqual(meta["due"], due)
+        self.assertEqual(meta["transitions"], ["accepted"])
+        student_meta = self.student.call(student_files)
+        self.assertEqual(student_meta["status"], "assigned")
+        self.assertEqual(student_meta["due"], due)
+        self.assertEqual(student_meta["transitions"], [])
+
+        # Student and anonymous cannot change status
+        self.assert_http(403, lambda: self.student.call(student_files + "?status", {
+            "attempt": None, "expectedStatus": "assigned", "revision": meta["revision"], "status": "accepted",
+        }))
+        self.assert_http(401, lambda: self.student.call(teacher_files + "?status", {
+            "attempt": None, "expectedStatus": "assigned", "revision": meta["revision"], "status": "accepted",
+        }))
+        self.assert_http(401, lambda: Client(self.base).call(teacher_files + "?status", {
+            "attempt": None, "expectedStatus": "assigned", "revision": meta["revision"], "status": "accepted",
+        }))
+        self.assert_http(403, lambda: self.teacher.http.open(Request(
+            self.base + teacher_files + "?status",
+            json.dumps({"attempt": None, "expectedStatus": "assigned", "revision": meta["revision"], "status": "accepted"}).encode(),
+            {"Content-Type": "application/json", "X-Desk-Role": "student"},
+        )))
+
+        # Invalid transitions without submission
+        for bad in ("submitted", "returned", "assigned"):
+            self.assert_http(400, lambda s=bad: self.teacher.call(teacher_files + "?status", {
+                "attempt": None, "expectedStatus": "assigned", "revision": meta["revision"], "status": s, "comment": "Комментарий",
+            }))
+        self.assert_http(400, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": None, "expectedStatus": "assigned", "revision": meta["revision"], "status": "accepted", "comment": "Без попытки",
+        }))
+        self.assert_http(400, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": None, "expectedStatus": "assigned", "status": "accepted",
+        }))
+
+        # Manual completion without submission: assigned -> accepted -> assigned
+        accepted = self.teacher.call(teacher_files + "?status", {
+            "attempt": None, "expectedStatus": "assigned", "revision": meta["revision"], "status": "accepted",
+        })
+        self.assertEqual(accepted["status"], "accepted")
+        self.assertTrue(accepted["completed"])
+        self.assertEqual(accepted["transitions"], ["assigned"])
+        self.assertEqual(accepted["revision"], meta["revision"] + 1)
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=done")["items"]], [task])
+        self.assertEqual(self.teacher.call("/api/students/cabinet?section=homework&status=open")["items"], [])
+        reopened = self.teacher.call(teacher_files + "?status", {
+            "attempt": None, "expectedStatus": "accepted", "revision": accepted["revision"], "status": "assigned",
+        })
+        self.assertEqual(reopened["status"], "assigned")
+        self.assertFalse(reopened["completed"])
+        self.assertEqual(reopened["transitions"], ["accepted"])
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=open")["items"]], [task])
+        # Stale form from before assigned -> accepted -> assigned cycle is rejected
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": None, "expectedStatus": "assigned", "revision": meta["revision"], "status": "accepted",
+        }))
+
+        # 2. Submission transitions, history & draft preservation, preview access checks
+        attempt1 = identity()
+        photo1_id, doc1_id = identity(), identity()
+        photo1 = photo_bytes("red")
+        upload(self.student, student_files + "/" + photo1_id, "Лист 1.png", photo1, attempt1)
+        upload(self.student, student_files + "/" + doc1_id, "Решение.pdf", pdf, attempt1)
+        # Draft photo is hidden from teacher and outsider before submission
+        self.assert_http(404, lambda: self.teacher.http.open(self.base + teacher_files + "/" + photo1_id))
+        self.assert_http(404, lambda: outsider.http.open(self.base + student_files + "/" + photo1_id))
+
+        self.student.call(student_files + "?submit", {"attempt": attempt1, "comment": "Первая попытка"})
+        # After submit, teacher and assigned student can fetch photo for preview/download; outsider/anon cannot
+        with self.teacher.http.open(self.base + teacher_files + "/" + photo1_id) as reply:
+            self.assertEqual(reply.read(), photo1)
+            self.assertEqual(reply.headers["Cache-Control"], "no-store")
+        with self.student.http.open(self.base + student_files + "/" + photo1_id) as reply:
+            self.assertEqual(reply.read(), photo1)
+        self.assert_http(404, lambda: outsider.http.open(self.base + student_files + "/" + photo1_id))
+        self.assert_http(401, lambda: Client(self.base).http.open(self.base + student_files + "/" + photo1_id))
+        self.assert_http(401, lambda: self.student.http.open(self.base + teacher_files + "/" + photo1_id))
+
+        submitted_meta = self.teacher.call(teacher_files)
+        self.assertEqual(submitted_meta["status"], "submitted")
+        self.assertEqual(submitted_meta["transitions"], ["returned", "accepted"])
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=review")["items"]], [task])
+
+        # Returning requires feedback and rejects past due dates
+        self.assert_http(400, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "submitted", "revision": submitted_meta["revision"], "status": "returned", "comment": "   ",
+        }))
+        self.assert_http(400, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "submitted", "revision": submitted_meta["revision"], "status": "returned",
+            "comment": "Исправьте", "due": now - 60,
+        }))
+
+        # submitted -> returned without due preserves existing due
+        ret = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "submitted", "revision": submitted_meta["revision"], "status": "returned", "comment": "Проверьте знак",
+        })
+        self.assertEqual(ret["status"], "returned")
+        self.assertEqual(ret["due"], due)
+        self.assertEqual(ret["transitions"], ["submitted", "accepted"])
+        self.assertEqual(self.teacher.call("/api/students/cabinet?section=homework&status=review")["items"], [])
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=open")["items"]], [task])
+
+        # Student starts draft for attempt 2 while returned; must survive teacher status changes
+        draft2, draft_file = identity(), identity()
+        upload(self.student, student_files + "/" + draft_file, "Черновик.pdf", pdf, draft2)
+
+        # returned -> submitted appends feedback without overwriting prior review
+        back_to_review = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "returned", "revision": ret["revision"], "status": "submitted", "comment": "Перепроверю",
+        })
+        self.assertEqual(back_to_review["status"], "submitted")
+        self.assertEqual(back_to_review["attempts"][0]["review"], "Проверьте знак\n\nПерепроверю")
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=review")["items"]], [task])
+        self.assertEqual({a["id"]: a["status"] for a in self.student.call(student_files)["attempts"]},
+                         {attempt1: "submitted", draft2: "draft"})
+
+        # submitted -> accepted appends review and synchronizes filters
+        done = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "submitted", "revision": back_to_review["revision"], "status": "accepted", "comment": "Верно",
+        })
+        self.assertEqual(done["status"], "accepted")
+        self.assertTrue(done["completed"])
+        self.assertEqual(done["transitions"], ["submitted", "returned"])
+        self.assertEqual(done["attempts"][0]["review"], "Проверьте знак\n\nПерепроверю\n\nВерно")
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=done")["items"]], [task])
+        self.assertEqual(self.teacher.call("/api/students/cabinet?section=homework&status=open")["items"], [])
+
+        # Invalid & stale writes rejected
+        self.assert_http(400, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "accepted", "revision": done["revision"], "status": "assigned",
+        }))
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "submitted", "revision": back_to_review["revision"], "status": "returned", "comment": "Устарело",
+        }))
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": None, "expectedStatus": "accepted", "revision": done["revision"], "status": "submitted",
+        }))
+
+        # Reopen accepted -> submitted preserves files, comments, reviews, and student draft
+        reopen_review = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "accepted", "revision": done["revision"], "status": "submitted",
+        })
+        self.assertEqual(reopen_review["status"], "submitted")
+        self.assertFalse(reopen_review["completed"])
+        self.assertEqual(reopen_review["attempts"][0]["comment"], "Первая попытка")
+        self.assertEqual(reopen_review["attempts"][0]["review"], "Проверьте знак\n\nПерепроверю\n\nВерно")
+        self.assertEqual([f["id"] for f in reopen_review["attempts"][0]["files"]], [photo1_id, doc1_id])
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=review")["items"]], [task])
+        self.assertEqual(self.teacher.call("/api/students/cabinet?section=homework&status=done")["items"], [])
+
+        # Stale form from before submitted -> accepted -> submitted cycle is rejected even though status & attempt match
+        stale_due = now + 9000
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "submitted", "revision": back_to_review["revision"],
+            "status": "returned", "comment": "Из устаревшей вкладки", "due": stale_due,
+        }))
+        after_stale = self.teacher.call(teacher_files)
+        self.assertEqual(after_stale["status"], "submitted")
+        self.assertEqual(after_stale["due"], due)
+        self.assertEqual(after_stale["revision"], reopen_review["revision"])
+        self.assertEqual(after_stale["attempts"][0]["review"], "Проверьте знак\n\nПерепроверю\n\nВерно")
+
+        # Accept again, then reopen accepted -> returned WITH new future due resets reminder & triggers SMS
+        reaccepted = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "submitted", "revision": reopen_review["revision"], "status": "accepted",
+        })
+        store = Store(self.database)
+        with store.connect() as db:
+            db.execute("UPDATE students SET phone=?,reminder_channel='sms' WHERE id=?", ("+79991234567", self.alice))
+            db.execute("UPDATE homework SET reminder='sent',claim_at=? WHERE id=?", (now - 100, task))
+
+        # Reopening accepted -> returned without due preserves reminder='sent' and due
+        ret_keep_due = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "accepted", "revision": reaccepted["revision"], "status": "returned", "comment": "Уточните ответ",
+        })
+        self.assertEqual(ret_keep_due["due"], due)
+        with store.connect() as db:
+            rem_row = db.execute("SELECT due,reminder,claim_at FROM homework WHERE id=?", (task,)).fetchone()
+            self.assertEqual((rem_row["due"], rem_row["reminder"]), (due, "sent"))
+            self.assertIsNotNone(rem_row["claim_at"])
+        self.assertEqual(send_reminders(store, lambda *args: self.messages.append(args), now), 0)
+
+        # returned -> accepted directly (with no comment preserves reviews)
+        direct_accepted = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "returned", "revision": ret_keep_due["revision"], "status": "accepted",
+        })
+        # accepted -> returned WITH new future due resets reminder='pending' and claim_at=NULL
+        new_due = now + 3600
+        ret_new_due = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "accepted", "revision": direct_accepted["revision"], "status": "returned",
+            "comment": "Доработайте до нового срока", "due": new_due,
+        })
+        self.assertEqual(ret_new_due["status"], "returned")
+        self.assertEqual(ret_new_due["due"], new_due)
+        with store.connect() as db:
+            rem_row = db.execute("SELECT due,reminder,claim_at FROM homework WHERE id=?", (task,)).fetchone()
+            self.assertEqual((rem_row["due"], rem_row["reminder"], rem_row["claim_at"]), (new_due, "pending", None))
+        self.assertEqual(send_reminders(store, lambda *args: self.messages.append(args), now), 1)
+
+        # Student submits preserved draft2; older attempt1 stays immutable and cannot be mutated via ?status
+        self.student.call(student_files + "?submit", {"attempt": draft2, "comment": "Вторая попытка"})
+        draft2_meta = self.teacher.call(teacher_files)
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt1, "expectedStatus": "submitted", "revision": draft2_meta["revision"], "status": "accepted",
+        }))
+        # While submitted, reminders do not fire even if reminder='pending'
+        with store.connect() as db:
+            db.execute("UPDATE homework SET reminder='pending',claim_at=NULL WHERE id=?", (task,))
+        self.assertEqual(send_reminders(store, lambda *args: self.messages.append(args), now), 0)
+
+        # Overdue stays independent from review status
+        with store.connect() as db:
+            db.execute("UPDATE homework SET due=? WHERE id=?", (now - 3600, task))
+        overdue_items = self.teacher.call("/api/students/cabinet?section=homework&status=overdue")["items"]
+        review_items = self.teacher.call("/api/students/cabinet?section=homework&status=review")["items"]
+        self.assertEqual([(r["id"], r["status"]) for r in overdue_items], [(task, "submitted")])
+        self.assertEqual([(r["id"], r["status"]) for r in review_items], [(task, "submitted")])
+
+        # Accept attempt2, then verify board reopen/complete actions stay synchronized with submission_status
+        accepted2 = self.teacher.call(teacher_files + "?status", {
+            "attempt": draft2, "expectedStatus": "submitted", "revision": draft2_meta["revision"], "status": "accepted",
+        })
+        self.assertEqual(self.teacher.call("/api/students/cabinet?section=homework&status=overdue")["items"], [])
+        self.teacher.call(self.path + "/homework", {"student": self.alice, "id": task, "action": "reopen"})
+        after_board_reopen = self.teacher.call(teacher_files)
+        self.assertEqual(after_board_reopen["status"], "submitted")
+        self.assertEqual(after_board_reopen["revision"], accepted2["revision"] + 1)
+        self.assertEqual([a["status"] for a in after_board_reopen["attempts"]], ["returned", "submitted"])
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=review")["items"]], [task])
+        self.assertEqual([r["id"] for r in self.teacher.call("/api/students/cabinet?section=homework&status=overdue")["items"]], [task])
+        # Board complete rejects submitted, accepts returned
+        self.assert_http(409, lambda: self.teacher.call(self.path + "/homework", {
+            "student": self.alice, "id": task, "action": "complete",
+        }))
+        returned2 = self.teacher.call(teacher_files + "?status", {
+            "attempt": draft2, "expectedStatus": "submitted", "revision": after_board_reopen["revision"], "status": "returned", "comment": "Ещё шаг",
+        })
+        self.teacher.call(self.path + "/homework", {"student": self.alice, "id": task, "action": "complete"})
+        after_board_complete = self.teacher.call(teacher_files)
+        self.assertEqual(after_board_complete["status"], "accepted")
+        self.assertEqual(after_board_complete["revision"], returned2["revision"] + 1)
+        self.assertEqual([a["status"] for a in after_board_complete["attempts"]], ["returned", "accepted"])
+
+        # Reassigned board makes homework non-editable and rejects status writes with 409
+        self.teacher.call(self.path + "/assignment", {"student": other})
+        reassigned_meta = self.teacher.call(teacher_files)
+        self.assertFalse(reassigned_meta["editable"])
+        self.assertEqual(reassigned_meta["transitions"], [])
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?status", {
+            "attempt": draft2, "expectedStatus": "accepted", "revision": reassigned_meta["revision"], "status": "submitted",
+        }))
+
+    def test_homework_review_retry_checks_deadline_conflict(self):
+        now = int(time.time())
+        due0 = now + 7200
+        due1 = now + 10800
+        due2 = now + 14400
+        task = self.task(due0, "Проверить повторную отправку проверки")
+        teacher_files = f"/api/students/homework/{task}/files"
+        student_files = f"/api/student/homework/{task}/files"
+
+        # Case 1: first review sets due1; exact retry succeeds, conflicting due2 or omitted due returns 409
+        attempt1 = identity()
+        self.student.call(student_files + "?submit", {"attempt": attempt1, "comment": "Попытка 1"})
+        rev1 = self.teacher.call(teacher_files)["revision"]
+        self.assert_http(400, lambda: self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt1, "status": "returned", "comment": "Без ревизии",
+        }))
+        first = self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt1, "status": "returned", "comment": "Перепроверьте шаг 2", "due": due1, "revision": rev1,
+        })
+        self.assertEqual((first["status"], first["due"]), ("returned", due1))
+        retry_same = self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt1, "status": "returned", "comment": "Перепроверьте шаг 2", "due": due1, "revision": rev1,
+        })
+        self.assertEqual((retry_same["status"], retry_same["due"], retry_same["revision"]),
+                         ("returned", due1, first["revision"]))
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt1, "status": "returned", "comment": "Перепроверьте шаг 2", "due": due2, "revision": rev1,
+        }))
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt1, "status": "returned", "comment": "Перепроверьте шаг 2", "revision": rev1,
+        }))
+        self.assertEqual(self.teacher.call(teacher_files)["due"], due1)
+
+        # Case 2: first review omits due; exact retry without due succeeds, retry with new due2 returns 409
+        attempt2 = identity()
+        self.student.call(student_files + "?submit", {"attempt": attempt2, "comment": "Попытка 2"})
+        rev2 = self.teacher.call(teacher_files)["revision"]
+        second = self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt2, "status": "returned", "comment": "Уточните вывод", "revision": rev2,
+        })
+        self.assertEqual((second["status"], second["due"]), ("returned", due1))
+        retry_no_due = self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt2, "status": "returned", "comment": "Уточните вывод", "revision": rev2,
+        })
+        self.assertEqual((retry_no_due["status"], retry_no_due["due"], retry_no_due["revision"]),
+                         ("returned", due1, second["revision"]))
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt2, "status": "returned", "comment": "Уточните вывод", "due": due2, "revision": rev2,
+        }))
+        self.assertEqual(self.teacher.call(teacher_files)["due"], due1)
+
+        # Case 3: stale legacy review after submitted -> accepted -> submitted cycle is rejected with 409
+        attempt3 = identity()
+        self.student.call(student_files + "?submit", {"attempt": attempt3, "comment": "Попытка 3"})
+        rev3 = self.teacher.call(teacher_files)["revision"]
+        accepted = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt3, "expectedStatus": "submitted", "revision": rev3, "status": "accepted",
+        })
+        reopened = self.teacher.call(teacher_files + "?status", {
+            "attempt": attempt3, "expectedStatus": "accepted", "revision": accepted["revision"], "status": "submitted",
+        })
+        self.assert_http(409, lambda: self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt3, "status": "accepted", "revision": rev3,
+        }))
+        after_stale_review = self.teacher.call(teacher_files)
+        self.assertEqual((after_stale_review["status"], after_stale_review["revision"]), ("submitted", reopened["revision"]))
 
 
 if __name__ == "__main__":

@@ -469,7 +469,33 @@
     </div>
   </dialog>
   <dialog id="homework-files-dialog" aria-labelledby="homework-files-title">
-    <h2 id="homework-files-title">Домашнее задание</h2>
+    <header class="homework-card-header">
+      <div class="homework-card-title-row">
+        <h2 id="homework-files-title">Домашнее задание</h2>
+        <div id="homework-card-badges" class="homework-card-badges"></div>
+      </div>
+      <div class="homework-card-meta">
+        <p id="homework-card-due" hidden></p>
+        <button type="button" id="homework-status-toggle" class="small" aria-expanded="false" hidden>Изменить статус</button>
+      </div>
+    </header>
+    <form id="homework-status-panel" class="homework-status-panel school-form" novalidate hidden>
+      <label for="homework-status-select">Новый статус</label>
+      <select id="homework-status-select"></select>
+      <div id="homework-status-comment-wrap" class="school-form" hidden>
+        <label for="homework-status-comment" id="homework-status-comment-label">Комментарий преподавателя</label>
+        <textarea id="homework-status-comment" rows="3" maxlength="4000"></textarea>
+      </div>
+      <div id="homework-status-due-wrap" class="school-form" hidden>
+        <label for="homework-status-due">Новый срок доработки (по желанию)</label>
+        <input id="homework-status-due" type="datetime-local">
+      </div>
+      <p id="homework-status-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="homework-status-cancel">Отмена</button>
+        <button type="submit" id="homework-status-save" class="primary">Сохранить статус</button>
+      </div>
+    </form>
     <p id="homework-file-instructions" class="homework-prose"></p>
     <section>
       <h3>Материалы преподавателя</h3>
@@ -526,6 +552,24 @@
     </div>
     <p id="homework-pdf-message" role="status"></p>
     <div id="homework-pdf-viewport" class="pdf-viewport"></div>
+  </dialog>
+  <dialog id="homework-photo-dialog" aria-labelledby="homework-photo-title">
+    <header class="photo-toolbar">
+      <h2 id="homework-photo-title"></h2>
+      <div class="photo-actions">
+        <a id="homework-photo-download" class="cabinet-link">Скачать</a>
+        <button type="button" data-close="homework-photo-dialog">К заданию</button>
+      </div>
+    </header>
+    <div id="homework-photo-nav" class="photo-nav" role="group" aria-label="Навигация по фото" hidden>
+      <button type="button" id="homework-photo-previous" aria-label="Предыдущее фото">←</button>
+      <span id="homework-photo-counter" role="status"></span>
+      <button type="button" id="homework-photo-next" aria-label="Следующее фото">→</button>
+    </div>
+    <p id="homework-photo-message" role="status"></p>
+    <div class="photo-viewport">
+      <img id="homework-photo-full" alt="">
+    </div>
   </dialog>
   <dialog id="profile-dialog" aria-labelledby="profile-title">
     <h2 id="profile-title">Карточка ученика</h2>

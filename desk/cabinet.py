@@ -1,6 +1,7 @@
 import time
 from urllib.parse import parse_qs
 
+from .homework_files import homework_status
 from .learning import profile
 from .plan import read_plan
 from .protocol import is_uuid, require, text_field
@@ -47,6 +48,12 @@ STUDENTS = """
 """
 
 
+def _with_homework_status(items):
+    for item in items:
+        item["status"] = homework_status(item["completed"], item.get("submission_status"))
+    return items
+
+
 def cabinet_data(db, query, student):
     values = parse_qs(query)
     get = lambda key, default="": values.get(key, [default])[0]
@@ -88,8 +95,8 @@ def cabinet_data(db, query, student):
     if section == "today":
         return {
             "recent": next(iter(select(BOARDS, owned, "updated DESC,id", 1)), None),
-            "homework": select(HOMEWORK, upcoming + [("due>=?", now)], "due,id", 3),
-            "overdue": select(HOMEWORK, upcoming + [("due<?", now)], "due DESC,id", 3),
+            "homework": _with_homework_status(select(HOMEWORK, upcoming + [("due>=?", now)], "due,id", 3)),
+            "overdue": _with_homework_status(select(HOMEWORK, upcoming + [("due<?", now)], "due DESC,id", 3)),
             "resets": select(STUDENTS, [("(password_reset IS NOT NULL)=?", 1)], "name,id", 5) if teacher else [],
         }
     if section == "plan":
@@ -124,4 +131,7 @@ def cabinet_data(db, query, student):
         if status == "overdue":
             conditions.append(("due<?", now))
     items = select(source, conditions, order, offset=(int(page) - 1) * PAGE_SIZE)
-    return {"items": items[:PAGE_SIZE], "more": len(items) > PAGE_SIZE}
+    page_items = items[:PAGE_SIZE]
+    if section == "homework":
+        _with_homework_status(page_items)
+    return {"items": page_items, "more": len(items) > PAGE_SIZE}

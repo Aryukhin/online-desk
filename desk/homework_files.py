@@ -33,6 +33,27 @@ MIMES = {
     ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
+STATUSES = ("assigned", "submitted", "returned", "accepted")
+
+
+def homework_status(completed, submission_status):
+    if completed:
+        return "accepted"
+    if submission_status in ("submitted", "returned"):
+        return submission_status
+    return "assigned"
+
+
+def allowed_transitions(current, has_attempt):
+    if not has_attempt:
+        return ["accepted"] if current == "assigned" else ["assigned"]
+    return [state for state in ("submitted", "returned", "accepted") if state != current]
+
+
+def append_review(existing, comment):
+    if not comment:
+        return existing
+    return f"{existing}\n\n{comment}" if existing else comment
 
 
 def file_type(name, stream, size):
@@ -162,9 +183,40 @@ class HomeworkFiles:
             return self.upload(request, teacher, task, attachment)
         if method == "POST" and attachment and action == "remove":
             return self.remove(request, teacher, task, attachment)
-        if method == "POST" and not attachment and action in ("submit", "review"):
+        if method == "POST" and not attachment and action in ("submit", "review", "status"):
             return self.transition(request, teacher, task, action)
         raise ApiError(404, "Страница не найдена.")
+
+    @staticmethod
+    def latest_attempt(db, task):
+        return db.execute(
+            """SELECT id,submitted,comment,review,review_due,status FROM homework_attempts
+               WHERE homework=? AND status!='draft' ORDER BY submitted DESC,rowid DESC LIMIT 1""",
+            (task,),
+        ).fetchone()
+
+    @staticmethod
+    def apply_status(db, task, latest, status, comment, due, expected_revision=None):
+        completed = int(status == "accepted")
+        rev_clause = " AND revision=?" if expected_revision is not None else ""
+        rev_param = (expected_revision,) if expected_revision is not None else ()
+        if due is not None:
+            updated = db.execute(
+                f"UPDATE homework SET completed=?,due=?,reminder='pending',claim_at=NULL,revision=revision+1 WHERE id=?{rev_clause}",
+                (completed, due, task, *rev_param),
+            )
+        else:
+            updated = db.execute(
+                f"UPDATE homework SET completed=?,revision=revision+1 WHERE id=?{rev_clause}",
+                (completed, task, *rev_param),
+            )
+        if updated.rowcount == 0:
+            raise ApiError(409, "Статус задания уже изменился. Обновите карточку.")
+        if latest is not None:
+            db.execute(
+                "UPDATE homework_attempts SET status=?,review=?,review_due=? WHERE id=?",
+                (status, append_review(latest["review"], comment), due, latest["id"]),
+            )
 
     def metadata(self, db, row, teacher):
         task = row["id"]
@@ -180,8 +232,20 @@ class HomeworkFiles:
                 materials.append(meta)
             elif item["attempt"] in attempts:
                 attempts[item["attempt"]]["files"].append(meta)
-        return {"files": materials, "attempts": list(attempts.values()), "completed": bool(row["completed"]),
-                "editable": bool(row["active"])}
+        non_draft = [item for item in attempts.values() if item["status"] != "draft"]
+        latest = non_draft[-1] if non_draft else None
+        status = homework_status(row["completed"], latest["status"] if latest else None)
+        editable = bool(row["active"])
+        return {
+            "files": materials,
+            "attempts": list(attempts.values()),
+            "completed": bool(row["completed"]),
+            "editable": editable,
+            "status": status,
+            "due": row["due"],
+            "revision": row["revision"],
+            "transitions": allowed_transitions(status, latest is not None) if (teacher and editable) else [],
+        }
 
     def download(self, request, teacher, task, attachment):
         with ExitStack() as stack:
@@ -394,15 +458,19 @@ class HomeworkFiles:
             raise ApiError(409, "Работа уже сдана или принята.")
 
     def transition(self, request, teacher, task, action):
-        require(teacher == (action == "review"))
+        if action == "submit" and teacher:
+            raise ApiError(403, "Это действие доступно ученику.")
+        if action in ("review", "status") and not teacher:
+            raise ApiError(403, "Это действие доступно преподавателю.")
         data = self.app.body(request)
         attempt, comment = data.get("attempt"), data.get("comment", "")
-        require(is_uuid(attempt) and text_field(comment, 4000, allow_empty=True))
+        require(text_field(comment, 4000, allow_empty=True))
         comment = comment.strip()
-        with self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = self.task(db, request, teacher, task, editing=True)
-            if action == "submit":
+        if action == "submit":
+            require(is_uuid(attempt))
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = self.task(db, request, False, task, editing=True)
                 existing = db.execute("SELECT status,comment FROM homework_attempts WHERE homework=? AND id=?",
                                       (task, attempt)).fetchone()
                 if existing and existing["status"] != "draft" and existing["comment"] == comment:
@@ -414,23 +482,58 @@ class HomeworkFiles:
                         "Добавьте файл или комментарий к работе.")
                 db.execute("""UPDATE homework_attempts SET submitted=?,status='submitted',comment=?,updated=?
                               WHERE id=?""", (now, comment, now, attempt))
-            else:
-                status, due = data.get("status"), data.get("due")
-                require(status in ("accepted", "returned") and (status != "returned" or bool(comment)),
-                        "Укажите комментарий для доработки.")
-                if due is not None:
-                    require(status == "returned" and type(due) is int and int(time.time()) < due <= 253402300799,
-                            "Укажите будущий срок доработки.")
-                changed = db.execute("""UPDATE homework_attempts SET review=?,status=?
-                                        WHERE id=? AND homework=? AND status='submitted'""",
-                                     (comment, status, attempt, task))
-                if not changed.rowcount:
-                    if db.execute("SELECT 1 FROM homework_attempts WHERE id=? AND homework=? AND status=? AND review=?",
-                                  (attempt, task, status, comment)).fetchone():
-                        return self.app.json({})
+                db.execute("UPDATE homework SET revision=revision+1 WHERE id=?", (task,))
+            return self.app.json({})
+
+        status, due = data.get("status"), data.get("due")
+        if action == "review":
+            revision = data.get("revision")
+            require(is_uuid(attempt))
+            require(type(revision) is int and revision >= 0)
+            require(status in ("accepted", "returned") and (status != "returned" or bool(comment)),
+                    "Укажите комментарий для доработки.")
+            if due is not None:
+                require(status == "returned" and type(due) is int and int(time.time()) < due <= 253402300799,
+                        "Укажите будущий срок доработки.")
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = self.task(db, request, True, task, editing=True)
+                latest = self.latest_attempt(db, task)
+                if latest is None or latest["id"] != attempt:
                     raise ApiError(409, "Попытка уже проверена или недоступна.")
-                if status == "accepted":
-                    db.execute("UPDATE homework SET completed=1 WHERE id=?", (task,))
-                elif due is not None:
-                    db.execute("UPDATE homework SET due=?,reminder='pending',claim_at=NULL WHERE id=?", (due, task))
-        return self.app.json({})
+                if not row["completed"] and latest["status"] == "submitted":
+                    if revision != row["revision"]:
+                        raise ApiError(409, "Статус задания уже изменился. Обновите карточку.")
+                    self.apply_status(db, task, latest, status, comment, due, expected_revision=revision)
+                elif not (bool(row["completed"]) == (status == "accepted") and latest["status"] == status
+                          and latest["review_due"] == due and (due is None or row["due"] == due)
+                          and row["revision"] == revision + 1
+                          and (latest["review"] == comment or (comment and latest["review"].endswith("\n\n" + comment)))):
+                    raise ApiError(409, "Попытка уже проверена или недоступна.")
+                updated = db.execute("SELECT h.*, 1 AS active FROM homework h WHERE h.id=?", (task,)).fetchone()
+                return self.app.json(self.metadata(db, updated, True))
+
+        expected_status = data.get("expectedStatus")
+        revision = data.get("revision")
+        require(attempt is None or is_uuid(attempt))
+        require(expected_status in STATUSES and status in STATUSES)
+        require(type(revision) is int and revision >= 0)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.task(db, request, True, task, editing=True)
+            latest = self.latest_attempt(db, task)
+            current = homework_status(row["completed"], latest["status"] if latest else None)
+            latest_id = latest["id"] if latest else None
+            if expected_status != current or attempt != latest_id or revision != row["revision"]:
+                raise ApiError(409, "Статус задания уже изменился. Обновите карточку.")
+            require(status in allowed_transitions(current, latest is not None), "Недопустимый переход статуса.")
+            if latest is None:
+                require(not comment, "Комментарий можно добавить только к сданной работе.")
+            if status == "returned":
+                require(bool(comment), "Укажите комментарий для доработки.")
+            if due is not None:
+                require(status == "returned" and type(due) is int and int(time.time()) < due <= 253402300799,
+                        "Укажите будущий срок доработки.")
+            self.apply_status(db, task, latest, status, comment, due, expected_revision=revision)
+            updated = db.execute("SELECT h.*, 1 AS active FROM homework h WHERE h.id=?", (task,)).fetchone()
+            return self.app.json(self.metadata(db, updated, True))
