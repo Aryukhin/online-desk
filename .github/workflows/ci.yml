@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies and Playwright
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt playwright
+
+      - name: Install Playwright Chromium
+        run: python -m playwright install --with-deps chromium
+
+      - name: Run full unit test suite
+        run: python -m unittest -v
+
+      - name: Run schema migration verification
+        run: |
+          python -m unittest -v \
+            tests.test_school.SchoolTests.test_version_one_database_migrates_with_existing_material \
+            tests.test_school.SchoolTests.test_migration_from_version_five \
+            tests.test_school.SchoolTests.test_plan_migration_from_version_six \
+            tests.test_school.SchoolTests.test_newer_schema_rejected
+
+      - name: Run backup and restore integrity check
+        run: |
+          python -m unittest -v \
+            tests.test_desk.DeskTests.test_round_trip_restart_and_restore
+          python - <<'PY'
+          import os
+          import sqlite3
+          import subprocess
+          import sys
+          import tempfile
+          from contextlib import closing
+          from pathlib import Path
+
+          from desk.schema import DATABASE_VERSION
+          from desk.store import Store
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              source = root / "source.sqlite3"
+              snapshot = root / "snapshot.sqlite3"
+              store = Store(source, "fixture-backup-password")
+              with store.connect() as db:
+                  db.execute(
+                      "INSERT INTO boards (id, title, invite, updated) VALUES (?, ?, ?, ?)",
+                      ("board-restore-check", "Проверка восстановления", "i" * 43, 1),
+                  )
+              env = dict(os.environ, DESK_DB=str(source))
+              subprocess.run(
+                  [sys.executable, "-m", "desk", "backup", str(snapshot)],
+                  check=True,
+                  env=env,
+              )
+              with closing(sqlite3.connect(snapshot)) as db:
+                  assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                  assert db.execute("PRAGMA user_version").fetchone()[0] == DATABASE_VERSION
+              restored = Store(snapshot)
+              with restored.connect() as db:
+                  assert restored.login(db, "fixture-backup-password") is not None
+                  row = db.execute(
+                      "SELECT title, invite FROM boards WHERE id=?",
+                      ("board-restore-check",),
+                  ).fetchone()
+                  assert row is not None
+                  assert (row["title"], row["invite"]) == ("Проверка восстановления", "i" * 43)
+          print("Backup/restore CLI and SQLite integrity check passed.")
+          PY
+
+      - name: Run browser E2E suite (board)
+        run: python -m tests.browser
+
+      - name: Run browser E2E suite (school)
+        run: python -m tests.browser_school

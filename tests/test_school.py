@@ -20,7 +20,7 @@ from desk import homework_files as homework_files_module
 from desk import self_study as self_study_module
 from desk.homework_files import ASSIGNMENT_CONTENT_TYPE, MAX_FILE
 from desk.messaging import Messengers, poll_telegram
-from desk.schema import DATABASE_VERSION
+from desk.schema import DATABASE_VERSION, MIGRATIONS, SCHOOL_SCHEMA
 from desk.self_study import SELF_STUDY_FILE_CONTENT_TYPE
 from desk.sms import REMINDER_LEAD, SmsError, send_reminders
 from desk.store import SCHEMA, Store, password_record
@@ -194,6 +194,147 @@ class SchoolTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM self_study_materials").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT student FROM board_students WHERE board=?", (self.board,)).fetchone()[0],
                              self.alice)
+
+    def test_migration_from_version_five(self):
+        old = self.database.parent / "v5.sqlite3"
+        board = identity()
+        lesson = identity()
+        student = identity()
+        obj = identity()
+        rev = identity()
+        task = identity()
+        invite = "v" * 43
+        lesson_invite = "l" * 43
+        stroke_value = stroke("#14795c")
+        with closing(sqlite3.connect(old)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            for script in (SCHEMA, SCHOOL_SCHEMA, MIGRATIONS[3], MIGRATIONS[4], MIGRATIONS[5]):
+                db.executescript(script)
+            with db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("INSERT INTO settings (key, value) VALUES ('password', ?)", (password_record(PASSWORD),))
+                db.execute(
+                    "INSERT INTO boards (id, title, invite, updated) VALUES (?, ?, ?, ?)",
+                    (board, "Доска v5", invite, 100),
+                )
+                db.execute(
+                    "INSERT INTO boards (id, title, invite, updated) VALUES (?, ?, ?, ?)",
+                    (lesson, "Занятие v5", lesson_invite, 101),
+                )
+                db.execute(
+                    "INSERT INTO objects (board, id, revision, source, position, value) VALUES (?, ?, ?, ?, ?, ?)",
+                    (board, obj, rev, rev, 1, json.dumps(stroke_value)),
+                )
+                db.execute(
+                    "INSERT INTO students (id, name, username, password, phone, reminder_channel, telegram_chat) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (student, "Мария", "maria", password_record(PASSWORD), "+79990000005", "telegram", "555123"),
+                )
+                db.execute("INSERT INTO board_students (board, student) VALUES (?, ?)", (board, student))
+                db.execute("INSERT INTO board_notes (board, text, revision) VALUES (?, ?, ?)", (board, "Заметка v5", rev))
+                db.execute(
+                    "INSERT INTO lessons (id, board, day, created) VALUES (?, ?, ?, ?)",
+                    (lesson, board, "2026-12-01", 101),
+                )
+                db.execute(
+                    "INSERT INTO student_profiles (student, subject, level, goals, notes) VALUES (?, ?, ?, ?, ?)",
+                    (student, "Алгебра", "8 класс", "Повторение", "Личная заметка v5"),
+                )
+                db.execute(
+                    "INSERT INTO homework (id, board, student, text, due, reminder, claim_at, lesson, completed) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (task, board, student, "Задача v5", 1800000000, "pending", None, lesson, 0),
+                )
+                db.execute("PRAGMA user_version=5")
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+
+        store = Store(old)
+        with store.connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], DATABASE_VERSION)
+            self.assertEqual([tuple(row) for row in db.execute("PRAGMA integrity_check").fetchall()], [("ok",)])
+            self.assertIsNotNone(store.login(db, PASSWORD))
+            tables = {
+                row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            for expected_table in (
+                "password_reset_requests",
+                "study_plans",
+                "homework_attempts",
+                "homework_files",
+                "self_study_tracks",
+                "self_study_topics",
+                "self_study_materials",
+            ):
+                self.assertIn(expected_table, tables)
+            self.assertEqual(db.execute("SELECT count(*) FROM password_reset_requests").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM self_study_tracks").fetchone()[0], 0)
+            board_row = db.execute("SELECT title, invite FROM boards WHERE id=?", (board,)).fetchone()
+            self.assertEqual((board_row["title"], board_row["invite"]), ("Доска v5", invite))
+            self.assertEqual(
+                json.loads(db.execute("SELECT value FROM objects WHERE board=? AND id=?", (board, obj)).fetchone()[0]),
+                stroke_value,
+            )
+            student_row = db.execute(
+                "SELECT name, username, phone, reminder_channel, telegram_chat, archived FROM students WHERE id=?",
+                (student,),
+            ).fetchone()
+            self.assertEqual(tuple(student_row), ("Мария", "maria", "+79990000005", "telegram", "555123", 0))
+            self.assertEqual(db.execute("SELECT student FROM board_students WHERE board=?", (board,)).fetchone()[0], student)
+            self.assertEqual(db.execute("SELECT text FROM board_notes WHERE board=?", (board,)).fetchone()[0], "Заметка v5")
+            self.assertEqual(
+                tuple(db.execute("SELECT subject, level, goals, notes FROM student_profiles WHERE student=?", (student,)).fetchone()),
+                ("Алгебра", "8 класс", "Повторение", "Личная заметка v5"),
+            )
+            hw_row = db.execute(
+                "SELECT text, lesson, completed, revision FROM homework WHERE id=?",
+                (task,),
+            ).fetchone()
+            self.assertEqual(tuple(hw_row), ("Задача v5", lesson, 0, 0))
+
+    def test_newer_schema_rejected(self):
+        self.teacher.call(self.path + "/operation", put(stroke()))
+        future = self.database.parent / "future.sqlite3"
+        future_version = DATABASE_VERSION + 1
+        backup(self.database, future)
+        with closing(sqlite3.connect(future)) as db:
+            db.execute(f"PRAGMA user_version={future_version}")
+            db.commit()
+
+        def snapshot_db(path):
+            with closing(sqlite3.connect(path)) as db:
+                integrity = db.execute("PRAGMA integrity_check").fetchall()
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                schema = db.execute(
+                    "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+                ).fetchall()
+                tables = [
+                    row[0] for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                    )
+                ]
+                rows = {
+                    table: db.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
+                    for table in tables
+                }
+                return integrity, version, schema, rows
+
+        before_integrity, before_version, before_schema, before_rows = snapshot_db(future)
+        self.assertEqual(before_integrity, [("ok",)])
+        self.assertEqual(before_version, future_version)
+        self.assertGreaterEqual(len(before_rows["boards"]), 1)
+        self.assertGreaterEqual(len(before_rows["objects"]), 1)
+        self.assertGreaterEqual(len(before_rows["students"]), 1)
+
+        with self.assertRaisesRegex(RuntimeError, "не поддерживает формат базы"):
+            Store(future)
+
+        after_integrity, after_version, after_schema, after_rows = snapshot_db(future)
+        self.assertEqual(after_integrity, [("ok",)])
+        self.assertEqual(after_version, future_version)
+        self.assertEqual(after_schema, before_schema)
+        self.assertEqual(after_rows, before_rows)
 
     def _upload_self_study_file(self, client, metadata, content, content_type=SELF_STUDY_FILE_CONTENT_TYPE,
                                 extra_headers=None, length_override=None):
