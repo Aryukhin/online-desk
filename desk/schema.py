@@ -1,4 +1,4 @@
-DATABASE_VERSION = 8
+DATABASE_VERSION = 9
 
 SCHOOL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -130,5 +130,42 @@ MIGRATIONS = {
             data BLOB NOT NULL
         );
         CREATE INDEX homework_files_task ON homework_files(homework);
+    """,
+    9: """
+        CREATE TABLE self_study_tracks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            goal TEXT NOT NULL DEFAULT '',
+            position INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 0,
+            updated INTEGER NOT NULL
+        );
+        CREATE TABLE self_study_topics (
+            id TEXT PRIMARY KEY,
+            track TEXT NOT NULL REFERENCES self_study_tracks(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            next_step TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            due TEXT
+        );
+        CREATE INDEX self_study_topics_track ON self_study_topics(track, position);
+        CREATE TABLE self_study_materials (
+            id TEXT PRIMARY KEY,
+            topic TEXT REFERENCES self_study_topics(id) ON DELETE SET NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            url TEXT,
+            name TEXT,
+            mime TEXT,
+            size INTEGER,
+            checksum TEXT,
+            data BLOB,
+            created INTEGER NOT NULL
+        );
+        CREATE INDEX self_study_materials_topic ON self_study_materials(topic);
     """,
 }

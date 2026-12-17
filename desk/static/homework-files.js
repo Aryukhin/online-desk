@@ -21,7 +21,7 @@ function button(text, action) {
   return item;
 }
 
-function upload(url, body, headers, progress) {
+export function upload(url, body, headers, progress) {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open("POST", url);

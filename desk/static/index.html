@@ -18,6 +18,7 @@
         <a data-section="students" href="/students">Ученики</a>
         <a data-section="boards" href="/teacher?section=boards">Мои доски</a>
         <a data-section="homework" href="/teacher?section=homework">Домашние задания</a>
+        <a data-section="self-study" href="/teacher?section=self-study">Самообразование</a>
         <a data-section="profile" href="/teacher?section=profile">Профиль</a>
       </nav>
       <button id="logout" class="sidebar-exit" type="button">Выйти</button>
@@ -65,6 +66,72 @@
       <section class="school-panel">
         <h2>Аккаунт преподавателя</h2>
         <p>Пароль можно сменить на сервере командой <code>python -m desk password</code>.</p>
+      </section>
+    </section>
+    <section id="teacher-self-study" class="library" aria-labelledby="self-study-title" hidden>
+      <header class="library-header">
+        <div>
+          <p class="course-kicker">Личный раздел преподавателя</p>
+          <h1 id="self-study-title">Самообразование</h1>
+        </div>
+        <button id="self-study-new-track" class="primary" type="button">Новое направление</button>
+      </header>
+      <p id="self-study-error" class="error" role="alert" hidden></p>
+      <section class="self-study-block" aria-labelledby="self-study-tracks-title">
+        <h2 id="self-study-tracks-title">Направления</h2>
+        <div id="self-study-tracks" class="self-study-tracks"></div>
+      </section>
+      <section id="self-study-active" class="self-study-block" hidden>
+        <div class="self-study-active-bar">
+          <p id="self-study-active-goal" class="self-study-goal" hidden></p>
+          <div id="self-study-active-actions" class="course-actions"></div>
+        </div>
+        <section id="self-study-route" class="study-plan" aria-label="Маршрут направления"></section>
+      </section>
+      <section id="self-study-materials-panel" class="school-panel self-study-materials-panel" aria-labelledby="self-study-materials-title">
+        <header class="cabinet-section-heading">
+          <h2 id="self-study-materials-title">Библиотека материалов</h2>
+          <div class="course-actions">
+            <button id="self-study-lib-add-link" type="button" class="small">Добавить ссылку</button>
+            <button id="self-study-lib-add-file" type="button" class="small">Загрузить файл</button>
+          </div>
+        </header>
+        <div class="profile-tabs" role="group" aria-label="Фильтр материалов">
+          <button type="button" class="small" data-self-study-filter="all" aria-pressed="true">Все</button>
+          <button type="button" class="small" data-self-study-filter="general" aria-pressed="false">Общая библиотека</button>
+          <button type="button" class="small" data-self-study-filter="track" aria-pressed="false">Текущее направление</button>
+        </div>
+        <form id="self-study-lib-link-form" class="school-form self-study-inline-form" hidden>
+          <label for="self-study-lib-link-title">Название ссылки</label>
+          <input id="self-study-lib-link-title" maxlength="160" required placeholder="Например, Справочник по грамматике">
+          <label for="self-study-lib-link-url">Адрес (http:// или https://)</label>
+          <input id="self-study-lib-link-url" type="url" maxlength="2000" required placeholder="https://example.com">
+          <label for="self-study-lib-link-desc">Краткое описание</label>
+          <textarea id="self-study-lib-link-desc" rows="2" maxlength="1000"></textarea>
+          <label for="self-study-lib-link-topic">Куда сохранить</label>
+          <select id="self-study-lib-link-topic"></select>
+          <div class="dialog-actions">
+            <button id="self-study-lib-link-cancel" type="button" class="small">Отмена</button>
+            <button type="submit" class="primary small">Сохранить ссылку</button>
+          </div>
+        </form>
+        <form id="self-study-lib-file-form" class="school-form self-study-inline-form" hidden>
+          <label for="self-study-lib-file-input">Файл (PDF, DOCX, PNG или JPEG, до 10 МиБ)</label>
+          <input id="self-study-lib-file-input" type="file" accept=".pdf,.docx,.jpg,.jpeg,.png" required>
+          <label for="self-study-lib-file-title">Название материала</label>
+          <input id="self-study-lib-file-title" maxlength="160" required placeholder="Название файла">
+          <label for="self-study-lib-file-desc">Краткое описание</label>
+          <textarea id="self-study-lib-file-desc" rows="2" maxlength="1000"></textarea>
+          <label for="self-study-lib-file-topic">Куда сохранить</label>
+          <select id="self-study-lib-file-topic"></select>
+          <p id="self-study-lib-file-status" role="status"></p>
+          <div class="dialog-actions">
+            <button id="self-study-lib-file-cancel" type="button" class="small">Отмена</button>
+            <button type="submit" class="primary small">Загрузить файл</button>
+          </div>
+        </form>
+        <p id="self-study-materials-error" class="error" role="alert" hidden></p>
+        <div id="self-study-materials-list" class="school-list"></div>
       </section>
     </section>
     <section id="board-library" class="library" aria-labelledby="library-title">
@@ -609,6 +676,91 @@
       <p class="error" id="lessons-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" data-close="lessons-dialog">Закрыть</button></div>
     </div>
+  </dialog>
+  <dialog id="self-study-track-dialog" aria-labelledby="self-study-track-heading">
+    <form id="self-study-track-form" class="school-form">
+      <h2 id="self-study-track-heading">Новое направление</h2>
+      <label for="self-study-track-title">Название направления</label>
+      <input id="self-study-track-title" maxlength="100" required placeholder="Например, Английский или Методика преподавания">
+      <label for="self-study-track-goal">Цель</label>
+      <textarea id="self-study-track-goal" rows="3" maxlength="500" placeholder="Какого результата вы хотите достичь"></textarea>
+      <p id="self-study-track-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="self-study-track-cancel" type="button">Отмена</button>
+        <button id="self-study-track-save" type="submit" class="primary">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="self-study-topic-dialog" aria-labelledby="self-study-topic-heading">
+    <form id="self-study-topic-form" class="school-form">
+      <h2 id="self-study-topic-heading">Тема</h2>
+      <div id="self-study-topic-fields" class="school-form">
+        <label for="self-study-topic-title">Тема</label>
+        <input id="self-study-topic-title" maxlength="100" required placeholder="Название темы">
+        <div class="topic-options">
+          <label>Статус
+            <select id="self-study-topic-status">
+              <option value="next">Впереди</option>
+              <option value="current">Изучаю</option>
+              <option value="done">Пройдено</option>
+            </select>
+          </label>
+          <label>Место в маршруте<select id="self-study-topic-position"></select></label>
+        </div>
+        <label for="self-study-topic-due">Срок (необязательно)</label>
+        <input id="self-study-topic-due" type="date">
+        <label for="self-study-topic-description">Описание</label>
+        <textarea id="self-study-topic-description" rows="2" maxlength="1500" placeholder="Что нужно изучить в этой теме"></textarea>
+        <label for="self-study-topic-notes">Конспект</label>
+        <textarea id="self-study-topic-notes" rows="5" maxlength="12000" placeholder="Личные записи, ключевые идеи, примеры"></textarea>
+        <label for="self-study-topic-next-step">Следующий шаг</label>
+        <textarea id="self-study-topic-next-step" rows="2" maxlength="1000" placeholder="Конкретное действие на следующий подход"></textarea>
+        <p id="self-study-topic-hint"></p>
+      </div>
+      <p id="self-study-topic-delete-note" hidden></p>
+      <p id="self-study-topic-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="self-study-topic-remove">Удалить тему</button>
+        <button type="button" id="self-study-topic-close">Отмена</button>
+        <button type="submit" class="primary" id="self-study-topic-save">Сохранить</button>
+      </div>
+    </form>
+    <section id="self-study-topic-materials-section" class="self-study-card-materials" hidden>
+      <header class="cabinet-section-heading">
+        <h3>Материалы темы</h3>
+        <div class="course-actions">
+          <button id="self-study-topic-add-link" type="button" class="small">Добавить ссылку</button>
+          <button id="self-study-topic-add-file" type="button" class="small">Загрузить файл</button>
+        </div>
+      </header>
+      <form id="self-study-topic-link-form" class="school-form self-study-inline-form" hidden>
+        <label for="self-study-topic-link-title">Название ссылки</label>
+        <input id="self-study-topic-link-title" maxlength="160" required placeholder="Название статьи или видео">
+        <label for="self-study-topic-link-url">Адрес (http:// или https://)</label>
+        <input id="self-study-topic-link-url" type="url" maxlength="2000" required placeholder="https://example.com">
+        <label for="self-study-topic-link-desc">Краткое описание</label>
+        <textarea id="self-study-topic-link-desc" rows="2" maxlength="1000"></textarea>
+        <div class="dialog-actions">
+          <button id="self-study-topic-link-cancel" type="button" class="small">Отмена</button>
+          <button type="submit" class="primary small">Сохранить ссылку</button>
+        </div>
+      </form>
+      <form id="self-study-topic-file-form" class="school-form self-study-inline-form" hidden>
+        <label for="self-study-topic-file-input">Файл (PDF, DOCX, PNG или JPEG, до 10 МиБ)</label>
+        <input id="self-study-topic-file-input" type="file" accept=".pdf,.docx,.jpg,.jpeg,.png" required>
+        <label for="self-study-topic-file-title">Название материала</label>
+        <input id="self-study-topic-file-title" maxlength="160" required placeholder="Название файла">
+        <label for="self-study-topic-file-desc">Краткое описание</label>
+        <textarea id="self-study-topic-file-desc" rows="2" maxlength="1000"></textarea>
+        <p id="self-study-topic-file-status" role="status"></p>
+        <div class="dialog-actions">
+          <button id="self-study-topic-file-cancel" type="button" class="small">Отмена</button>
+          <button type="submit" class="primary small">Загрузить файл</button>
+        </div>
+      </form>
+      <p id="self-study-topic-materials-error" class="error" role="alert" hidden></p>
+      <div id="self-study-topic-materials" class="school-list"></div>
+    </section>
   </dialog>
 </body>
 </html>

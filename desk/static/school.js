@@ -1,6 +1,7 @@
 import { saveHomeworkWithFile, setupHomeworkFiles } from "./homework-files.js";
 import { showCourse } from "./learning.js";
 import { renderPlan } from "./plan.js";
+import { showSelfStudy } from "./self-study.js";
 import { uid } from "./canvas.js";
 
 const el = (id) => document.getElementById(id);
@@ -108,6 +109,7 @@ function homeworkRow(task, options = {}) {
 const teacherPanels = {
   today: "teacher-today", boards: "board-library", students: "student-roster",
   homework: "teacher-homework", lessons: "teacher-homework", profile: "teacher-profile",
+  "self-study": "teacher-self-study",
 };
 
 function selectNav(container, section) {
@@ -357,6 +359,12 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
 
   async function teacherPortal(section) {
     try {
+      if (section === "self-study") {
+        const data = await api("/api/teacher/self-study");
+        showTeacher("self-study");
+        showSelfStudy(data, api);
+        return;
+      }
       const data = await cabinet(true, section, filterValues());
       showTeacher(section);
       show("teacher-homework-new", section === "homework");
