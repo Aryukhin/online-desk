@@ -6,7 +6,40 @@ const MAX_SIZE = 10 * 1024 * 1024;
 const MAX_DOCUMENTS = 5;
 const PHOTO_MIMES = new Set(["image/jpeg", "image/png"]);
 const isPhoto = file => file.mime ? PHOTO_MIMES.has(file.mime) : /\.(?:jpe?g|png)$/i.test(file.name.trim());
-const statuses = { submitted: "На проверке", returned: "На доработке", accepted: "Принято" };
+const dueDateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
+const attemptDateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
+
+export const HOMEWORK_STATUSES = {
+  assigned: "Назначено",
+  submitted: "На проверке",
+  returned: "На доработке",
+  accepted: "Принято",
+};
+
+export function homeworkStatus(task) {
+  if (task?.status && HOMEWORK_STATUSES[task.status]) return task.status;
+  if (task?.completed) return "accepted";
+  if (task?.submission_status === "submitted" || task?.submission_status === "returned") {
+    return task.submission_status;
+  }
+  return "assigned";
+}
+
+export function statusBadge(status) {
+  const key = HOMEWORK_STATUSES[status] ? status : "assigned";
+  const badge = document.createElement("span");
+  badge.className = "homework-status-badge";
+  badge.dataset.status = key;
+  badge.textContent = HOMEWORK_STATUSES[key];
+  return badge;
+}
+
+export function overdueBadge() {
+  const badge = document.createElement("span");
+  badge.className = "homework-overdue-badge";
+  badge.textContent = "Срок прошёл";
+  return badge;
+}
 
 function node(tag, text) {
   const item = document.createElement(tag);
@@ -84,6 +117,60 @@ function previewPdf(file, url) {
     });
 }
 
+function previewPhoto(photos, startIndex, basePath) {
+  const dialog = el("homework-photo-dialog");
+  if (dialog.open || !photos.length) return;
+  const title = el("homework-photo-title");
+  const download = el("homework-photo-download");
+  const nav = el("homework-photo-nav");
+  const previous = el("homework-photo-previous");
+  const next = el("homework-photo-next");
+  const counter = el("homework-photo-counter");
+  const message = el("homework-photo-message");
+  const image = el("homework-photo-full");
+  let index = Math.max(0, Math.min(startIndex, photos.length - 1));
+
+  function show(targetIndex) {
+    index = targetIndex;
+    const photo = photos[index];
+    const url = basePath + "/" + photo.id;
+    title.textContent = photo.name;
+    download.href = url;
+    download.setAttribute("aria-label", "Скачать " + photo.name);
+    nav.hidden = photos.length <= 1;
+    counter.textContent = photos.length > 1 ? `Фото ${index + 1} из ${photos.length}` : "";
+    previous.disabled = index <= 0;
+    next.disabled = index >= photos.length - 1;
+    message.textContent = "Загрузка фото…";
+    image.alt = photo.name;
+    image.onload = () => { message.textContent = ""; };
+    image.onerror = () => { message.textContent = "Не удалось загрузить фото. Попробуйте скачать файл."; };
+    image.src = url;
+  }
+
+  previous.onclick = () => { if (index > 0) show(index - 1); };
+  next.onclick = () => { if (index < photos.length - 1) show(index + 1); };
+  const onKeyDown = (event) => {
+    if (event.key === "ArrowLeft" && index > 0) {
+      event.preventDefault();
+      show(index - 1);
+    } else if (event.key === "ArrowRight" && index < photos.length - 1) {
+      event.preventDefault();
+      show(index + 1);
+    }
+  };
+  dialog.addEventListener("keydown", onKeyDown);
+  dialog.onclose = () => {
+    dialog.removeEventListener("keydown", onKeyDown);
+    image.onload = image.onerror = null;
+    image.removeAttribute("src");
+    image.alt = "";
+    message.textContent = "";
+  };
+  show(index);
+  dialog.showModal();
+}
+
 export function setupHomeworkFiles(api) {
   const dialog = el("homework-files-dialog");
   const picker = el("homework-file-picker");
@@ -94,6 +181,18 @@ export function setupHomeworkFiles(api) {
   const error = el("homework-file-error");
   const close = el("homework-files-close");
   const title = el("homework-files-title");
+  const cardBadges = el("homework-card-badges");
+  const cardDue = el("homework-card-due");
+  const statusToggle = el("homework-status-toggle");
+  const statusPanel = el("homework-status-panel");
+  const statusSelect = el("homework-status-select");
+  const statusCommentWrap = el("homework-status-comment-wrap");
+  const statusCommentLabel = el("homework-status-comment-label");
+  const statusComment = el("homework-status-comment");
+  const statusDueWrap = el("homework-status-due-wrap");
+  const statusDue = el("homework-status-due");
+  const statusError = el("homework-status-error");
+  const statusCancel = el("homework-status-cancel");
   const comment = el("homework-answer");
   const send = el("homework-send");
   const review = el("homework-review");
@@ -112,16 +211,85 @@ export function setupHomeworkFiles(api) {
 
   close.onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
-  dialog.onclose = () => { if (changed) void updateParent?.(); };
+  dialog.onclose = () => {
+    if (!changed) return;
+    changed = false;
+    Promise.resolve(updateParent?.({ rethrow: false })).catch(() => {});
+  };
 
   function lock(locked) {
     busy = locked;
-    for (const control of dialog.querySelectorAll("input, textarea, button")) control.disabled = locked;
+    for (const control of dialog.querySelectorAll("input, textarea, button, select")) control.disabled = locked;
   }
 
   function setError(text) {
     error.hidden = !text;
     error.textContent = text;
+  }
+
+  function setStatusError(text) {
+    statusError.hidden = !text;
+    statusError.textContent = text;
+  }
+
+  async function syncParent() {
+    changed = true;
+    if (!updateParent) return;
+    try {
+      await updateParent({ rethrow: true });
+      changed = false;
+    } catch {
+      changed = true;
+    }
+  }
+
+  function latestNonDraftAttempt() {
+    const nonDraft = (state?.attempts || []).filter(item => item.status !== "draft");
+    return nonDraft[nonDraft.length - 1] || null;
+  }
+
+  function renderHeaderBadges(statusKey, dueSeconds) {
+    const badges = [statusBadge(statusKey)];
+    if (Number.isFinite(dueSeconds) && dueSeconds * 1000 <= Date.now() && statusKey !== "accepted") {
+      badges.push(overdueBadge());
+    }
+    cardBadges.replaceChildren(...badges);
+    if (Number.isFinite(dueSeconds)) {
+      cardDue.textContent = "Срок сдачи: " + dueDateFormat.format(dueSeconds * 1000);
+      cardDue.hidden = false;
+    } else {
+      cardDue.textContent = "";
+      cardDue.hidden = true;
+    }
+  }
+
+  function syncStatusFields() {
+    const target = statusSelect.value;
+    const hasAttempt = Boolean(latestNonDraftAttempt());
+    statusCommentWrap.hidden = !hasAttempt;
+    statusCommentLabel.textContent = target === "returned"
+      ? "Комментарий для доработки (обязательно)"
+      : "Комментарий преподавателя (по желанию)";
+    statusDueWrap.hidden = target !== "returned";
+  }
+
+  function renderStatusControls() {
+    const transitions = !student && state?.editable && Array.isArray(state.transitions) ? state.transitions : [];
+    statusToggle.hidden = !transitions.length;
+    if (!transitions.length) {
+      statusPanel.hidden = true;
+      statusToggle.setAttribute("aria-expanded", "false");
+      statusSelect.replaceChildren();
+      return;
+    }
+    const previousValue = statusSelect.value;
+    statusSelect.replaceChildren(...transitions.map(value => {
+      const option = node("option", HOMEWORK_STATUSES[value] || value);
+      option.value = value;
+      return option;
+    }));
+    if (transitions.includes(previousValue)) statusSelect.value = previousValue;
+    syncStatusFields();
   }
 
   function fileRows(files, container, editable) {
@@ -182,6 +350,8 @@ export function setupHomeworkFiles(api) {
     const active = state.attempts.find(attempt => attempt.status === "submitted");
     const savedDraft = state.attempts.find(attempt => attempt.status === "draft");
     if (savedDraft) draft = savedDraft.id;
+    renderHeaderBadges(homeworkStatus(state), state.due);
+    renderStatusControls();
     const canAnswer = student && state.editable && !state.completed && !active;
     const canUpload = student ? canAnswer : state.editable;
     const files = student ? savedDraft?.files || [] : state.files;
@@ -200,15 +370,71 @@ export function setupHomeworkFiles(api) {
     el("homework-attempt-history").hidden = !history.length;
     el("homework-attempts").replaceChildren(...history.map(item => {
       const article = node("article");
-      const date = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
-      const heading = node("strong", statuses[item.status] + " · " + date.format(item.submitted * 1000));
-      const list = node("ul");
-      fileRows(item.files, list, false);
-      article.append(heading);
+      article.className = "homework-attempt";
+      const header = node("div");
+      header.className = "homework-attempt-header";
+      const stamp = node("time", attemptDateFormat.format(item.submitted * 1000));
+      stamp.dateTime = new Date(item.submitted * 1000).toISOString();
+      header.append(statusBadge(item.status), stamp);
+      article.append(header);
       if (item.comment) article.append(node("p", item.comment));
-      if (item.files.length) article.append(list);
-      const pdf = photoPdfButton(item);
-      if (pdf) article.append(pdf);
+
+      const photos = item.files.filter(isPhoto);
+      const documents = item.files.filter(file => !isPhoto(file));
+      if (photos.length) {
+        const photoSection = node("div");
+        photoSection.className = "homework-photo-section";
+        const bar = node("div");
+        bar.className = "homework-photo-bar";
+        const count = node("span", `Фото (${photos.length})`);
+        count.className = "homework-photo-count";
+        bar.append(count);
+        const pdf = photoPdfButton(item);
+        if (pdf) {
+          pdf.classList.add("small");
+          bar.append(pdf);
+        }
+        const gallery = node("div");
+        gallery.className = "homework-photo-gallery";
+        photos.forEach((photo, index) => {
+          const url = path + "/" + photo.id;
+          const card = node("figure");
+          card.className = "homework-photo-card";
+          const thumb = button("", () => previewPhoto(photos, index, path));
+          thumb.className = "homework-photo-thumb";
+          thumb.setAttribute("aria-label", "Открыть фото " + photo.name);
+          const img = node("img");
+          img.loading = "lazy";
+          img.decoding = "async";
+          img.alt = photo.name;
+          img.src = url;
+          thumb.append(img);
+
+          const caption = node("figcaption");
+          caption.className = "homework-photo-meta";
+          const name = node("span", photo.name);
+          name.className = "homework-photo-name";
+          const actions = node("div");
+          actions.className = "homework-photo-actions";
+          const size = node("small", Math.ceil(photo.size / 1024) + " КБ");
+          const download = node("a", "Скачать");
+          download.href = url;
+          download.setAttribute("aria-label", "Скачать " + photo.name);
+          actions.append(size, download);
+          caption.append(name, actions);
+
+          card.append(thumb, caption);
+          gallery.append(card);
+        });
+        photoSection.append(bar, gallery);
+        article.append(photoSection);
+      }
+      if (documents.length) {
+        const list = node("ul");
+        list.className = "homework-files homework-attempt-docs";
+        fileRows(documents, list, false);
+        article.append(list);
+      }
       if (item.review) article.append(node("p", "Комментарий преподавателя — " + item.review));
       return article;
     }));
@@ -278,23 +504,110 @@ export function setupHomeworkFiles(api) {
   send.onclick = () => run(async () => {
     await api(path + "?submit", { attempt: draft, comment: comment.value });
     comment.value = "";
-    changed = true;
     await load();
     status.textContent = "Работа отправлена на проверку.";
+    await syncParent();
   });
 
   function check(attempt, decision) {
     void run(async () => {
-      await api(path + "?review", {
-        attempt: attempt.id, status: decision, comment: reviewText.value,
-        due: decision === "returned" && revisedDue.value ? Math.floor(Date.parse(revisedDue.value) / 1000) : null,
+      let due = null;
+      if (decision === "returned" && revisedDue.value) {
+        const parsed = Date.parse(revisedDue.value);
+        if (!Number.isFinite(parsed)) throw new Error("Укажите корректный срок доработки.");
+        due = Math.floor(parsed / 1000);
+      }
+      const confirmed = await api(path + "?review", {
+        attempt: attempt.id, status: decision, comment: reviewText.value, due, revision: state.revision,
       });
       reviewText.value = revisedDue.value = "";
-      changed = true;
-      await load();
+      statusPanel.hidden = true;
+      statusToggle.setAttribute("aria-expanded", "false");
+      state = confirmed;
+      render();
       status.textContent = decision === "accepted" ? "Работа принята." : "Работа возвращена на доработку.";
+      await syncParent();
     });
   }
+
+  statusToggle.onclick = () => {
+    if (busy || statusToggle.hidden) return;
+    const open = statusPanel.hidden;
+    setStatusError("");
+    if (open) {
+      statusComment.value = "";
+      statusDue.value = "";
+      renderStatusControls();
+    }
+    statusPanel.hidden = !open;
+    statusToggle.setAttribute("aria-expanded", String(open));
+    if (open) statusSelect.focus();
+  };
+
+  statusCancel.onclick = () => {
+    setStatusError("");
+    statusPanel.hidden = true;
+    statusToggle.setAttribute("aria-expanded", "false");
+  };
+
+  statusSelect.onchange = () => {
+    setStatusError("");
+    syncStatusFields();
+  };
+
+  statusComment.oninput = () => setStatusError("");
+  statusDue.oninput = () => setStatusError("");
+
+  statusPanel.onsubmit = async (event) => {
+    event.preventDefault();
+    if (busy || !state) return;
+    setError("");
+    setStatusError("");
+    const target = statusSelect.value;
+    const latest = latestNonDraftAttempt();
+    const commentText = statusComment.value.trim();
+    if (target === "returned" && !commentText) {
+      setStatusError("Укажите комментарий для доработки.");
+      statusComment.focus();
+      return;
+    }
+    let due = null;
+    if (target === "returned" && statusDue.value) {
+      const parsed = Date.parse(statusDue.value);
+      if (!Number.isFinite(parsed)) {
+        setStatusError("Укажите корректный срок доработки.");
+        statusDue.focus();
+        return;
+      }
+      due = Math.floor(parsed / 1000);
+    }
+    lock(true);
+    status.textContent = "Сохраняем статус…";
+    try {
+      const confirmed = await api(path + "?status", {
+        attempt: latest ? latest.id : null,
+        expectedStatus: homeworkStatus(state),
+        revision: state.revision,
+        status: target,
+        comment: latest ? commentText : "",
+        due,
+      });
+      state = confirmed;
+      statusComment.value = "";
+      statusDue.value = "";
+      statusPanel.hidden = true;
+      statusToggle.setAttribute("aria-expanded", "false");
+      render();
+      status.textContent = "Статус обновлён: " + HOMEWORK_STATUSES[homeworkStatus(state)] + ".";
+      await syncParent();
+    } catch (e) {
+      renderHeaderBadges(homeworkStatus(state), state.due);
+      setStatusError(e.status ? e.message : "Нет связи с сервером.");
+      status.textContent = "";
+    } finally {
+      lock(false);
+    }
+  };
 
   return async (task, forStudent, refresh) => {
     if (dialog.open) return;
@@ -303,9 +616,16 @@ export function setupHomeworkFiles(api) {
     draft = uid();
     updateParent = refresh;
     changed = false;
+    state = null;
     failedUploads = new Map();
     title.textContent = task.title || "Домашнее задание";
-    el("homework-file-instructions").textContent = task.text;
+    renderHeaderBadges(homeworkStatus(task), task.due);
+    statusToggle.hidden = true;
+    statusToggle.setAttribute("aria-expanded", "false");
+    statusPanel.hidden = true;
+    statusComment.value = statusDue.value = "";
+    setStatusError("");
+    el("homework-file-instructions").textContent = task.text || "";
     el("homework-file-instructions").hidden = !task.text;
     comment.value = reviewText.value = revisedDue.value = "";
     status.textContent = "Загрузка…";

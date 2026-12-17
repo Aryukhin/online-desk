@@ -402,19 +402,72 @@ button.plan-topic:hover:not(:disabled) { background: none; }
 
 #profile-start:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
-#homework-files-dialog { width: min(620px, calc(100% - 24px)); }
+#homework-files-dialog { width: min(680px, calc(100% - 24px)); max-width: calc(100% - 24px); overflow-x: hidden; }
 #homework-files-dialog h3 { font-size: 1rem; margin: 16px 0 4px; }
+.homework-entry-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; margin-bottom: 2px; }
+.homework-entry-heading a { overflow-wrap: anywhere; }
+.homework-status-badge, .homework-overdue-badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px;
+  border-radius: 999px; border: 1px solid #c5d2e6; background: #eef2f8; color: #2c3e5a;
+  font-size: .8rem; font-weight: 650; line-height: 1.35; white-space: nowrap; flex: none;
+}
+.homework-status-badge::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; background: #5a6f8f;
+}
+.homework-status-badge[data-status="assigned"] { background: #eef2f8; color: #2c3e5a; border-color: #c5d2e6; }
+.homework-status-badge[data-status="assigned"]::before { background: #5a6f8f; }
+.homework-status-badge[data-status="submitted"] { background: #e7f0ff; color: #1842b8; border-color: #b8cffd; }
+.homework-status-badge[data-status="submitted"]::before { background: #224ed0; }
+.homework-status-badge[data-status="returned"] { background: #fff4e2; color: #8a4706; border-color: #f2cc92; }
+.homework-status-badge[data-status="returned"]::before { background: #c96a0b; }
+.homework-status-badge[data-status="accepted"] { background: #e6f7f0; color: #0d5c45; border-color: #a6dfc9; }
+.homework-status-badge[data-status="accepted"]::before { background: #14795c; }
+.homework-overdue-badge { background: #fdecef; color: #9e2131; border-color: #f1b8c0; }
+
+.homework-card-header { display: grid; gap: 8px; margin-bottom: 12px; min-width: 0; }
+.homework-card-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
+.homework-card-title-row h2 { overflow-wrap: anywhere; min-width: 0; }
+.homework-card-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.homework-card-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+#homework-card-due { font-size: .88rem; color: var(--muted); }
+.homework-status-panel {
+  margin: 0 0 12px; padding: 12px; border: 1px solid var(--line);
+  border-radius: 10px; background: #f8faff;
+}
 .homework-prose, #homework-attempts p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .homework-files { list-style: none; margin: 8px 0; padding: 0; }
-.homework-files li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 0; }
+.homework-files li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 0; min-width: 0; }
 .homework-files a { color: var(--blue); overflow-wrap: anywhere; }
 .homework-files li + li { border-top: 1px solid var(--line); }
 .homework-files button { margin-left: auto; }
 .file-drop { display: grid; gap: 8px; margin: 12px 0; border: 1px dashed #a5b7d4; border-radius: 10px; padding: 14px; }
-#homework-attempts article { padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
-#homework-attempts p + p { margin-top: 6px; }
+#homework-attempts article { padding: 12px; border: 1px solid var(--line); border-radius: 10px; min-width: 0; display: grid; gap: 8px; }
+.homework-attempt-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.homework-attempt-header time { color: var(--muted); font-size: .86rem; }
+.homework-photo-section { display: grid; gap: 8px; min-width: 0; }
+.homework-photo-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.homework-photo-count { font-size: .88rem; font-weight: 600; color: var(--muted); }
+.homework-photo-gallery {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 136px), 1fr));
+  gap: 10px; min-width: 0;
+}
+.homework-photo-card {
+  margin: 0; min-width: 0; display: flex; flex-direction: column;
+  border: 1px solid var(--line); border-radius: 10px; background: #fbfcff; overflow: hidden;
+}
+.homework-photo-thumb {
+  display: block; width: 100%; aspect-ratio: 4 / 3; padding: 0; min-height: 0;
+  border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: #eef2fa; overflow: hidden;
+}
+.homework-photo-thumb:hover:not(:disabled) { background: #e4ecfc; }
+.homework-photo-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.homework-photo-meta { display: grid; gap: 4px; padding: 8px; min-width: 0; }
+.homework-photo-name { font-size: .83rem; font-weight: 600; line-height: 1.3; color: var(--ink); overflow-wrap: anywhere; word-break: break-word; }
+.homework-photo-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; font-size: .82rem; }
+.homework-photo-actions small { color: var(--muted); }
+.homework-photo-actions a { color: var(--blue); font-weight: 600; }
+.homework-attempt-docs { margin: 0; }
 #homework-response-export:empty { display: none; }
-#homework-attempts article > button { margin-block: 4px 8px; }
 
 /* Personal study area in the teacher profile */
 #teacher-profile { max-width: 1080px; }
@@ -491,7 +544,7 @@ button.plan-topic:hover:not(:disabled) { background: none; }
 
 .homework-files li > span { overflow-wrap: anywhere; min-width: 0; flex: 1 1 10rem; }
 .homework-files button { margin-left: 0; }
-#homework-initial-status:empty, #homework-pdf-message:empty { display: none; }
+#homework-initial-status:empty, #homework-pdf-message:empty, #homework-photo-message:empty { display: none; }
 #homework-pdf-dialog {
   width: min(960px, calc(100% - 24px)); height: min(900px, calc(100dvh - 24px));
   max-height: calc(100dvh - 24px); padding: clamp(10px, 2vw, 20px);
@@ -504,3 +557,25 @@ button.plan-topic:hover:not(:disabled) { background: none; }
 .pdf-pages button { min-width: 44px; min-height: 44px; }
 .pdf-viewport { min-height: 0; flex: 1; overflow: auto; background: #f3f6fb; border-radius: 8px; }
 .pdf-viewport canvas { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+#homework-photo-dialog {
+  width: min(960px, calc(100% - 24px)); max-height: calc(100dvh - 24px);
+  padding: clamp(10px, 2vw, 20px); overflow-x: hidden;
+}
+#homework-photo-dialog[open] { display: flex; flex-direction: column; gap: 8px; }
+.photo-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.photo-toolbar h2 { font-size: 1.05rem; overflow-wrap: anywhere; min-width: 0; flex: 1 1 12rem; }
+.photo-actions, .photo-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.photo-nav { justify-content: center; }
+.photo-nav button { min-width: 44px; min-height: 44px; }
+.photo-viewport {
+  min-height: 0; flex: 1; overflow: auto; display: grid; place-items: center;
+  background: #f3f6fb; border-radius: 8px; padding: 8px;
+}
+.photo-viewport img {
+  display: block; max-width: 100%; max-height: calc(100dvh - 200px);
+  width: auto; height: auto; object-fit: contain; border-radius: 6px;
+}
+@media (max-width: 540px) {
+  #homework-files-dialog { padding: 16px; }
+  .homework-photo-gallery { grid-template-columns: repeat(auto-fill, minmax(min(100%, 124px), 1fr)); gap: 8px; }
+}

@@ -1,4 +1,4 @@
-import { saveHomeworkWithFile, setupHomeworkFiles } from "./homework-files.js";
+import { homeworkStatus, overdueBadge, saveHomeworkWithFile, setupHomeworkFiles, statusBadge } from "./homework-files.js";
 import { showCourse } from "./learning.js";
 import { renderPlan } from "./plan.js";
 import { uid } from "./canvas.js";
@@ -71,23 +71,21 @@ const reminderText = {
 function homeworkRow(task, options = {}) {
   const item = node("article", null, "school-entry");
   const content = node("div");
+  const status = homeworkStatus(task);
+  const expired = Number.isFinite(task.due) && task.due * 1000 <= Date.now();
+  const heading = node("div", null, "homework-entry-heading");
   if (options.link) {
     const link = node("a", task.title);
     link.href = (options.teacher ? "/board/" : "/student/board/") + (task.lesson || task.board) + "?lesson=1";
     if (options.teacher) content.append(node("small", task.student_name));
     if (task.day) content.append(node("small", new Date(task.day + "T12:00").toLocaleDateString("ru")));
-    content.append(link);
+    heading.append(link);
   }
-  content.append(node("p", task.text || task.material_name || "Домашнее задание"), dateNode(task.due * 1000));
-  const expired = task.due * 1000 <= Date.now();
-  if (task.completed) content.append(node("small", "Завершено"));
-  else if (task.submission_status === "submitted") content.append(node("small", "На проверке"));
-  else if (task.submission_status === "returned") content.append(node("small", "На доработке"));
-  if (options.edit) {
-    content.append(node("small", task.reminder === "pending" && expired ? "Срок прошёл"
-      : reminderText[task.reminder]));
-  } else if (expired && !task.completed) {
-    content.append(node("small", "Срок прошёл"));
+  heading.append(statusBadge(status));
+  if (expired && status !== "accepted") heading.append(overdueBadge());
+  content.append(heading, node("p", task.text || task.material_name || "Домашнее задание"), dateNode(task.due * 1000));
+  if (options.edit && task.reminder && !(task.reminder === "pending" && expired)) {
+    content.append(node("small", reminderText[task.reminder]));
   }
   item.append(content);
   if (options.edit || options.files || options.remove) {
@@ -164,8 +162,8 @@ function recentPanel(target, recent, teacher) {
 
 export function setupSchool({ api, getClientId, entrance, teacherSession, createBoard }) {
   const openFiles = setupHomeworkFiles(api);
-  const teacherFiles = task => openFiles(task, false, () => teacherPortal(filters.get("section") || "today"));
-  const studentFiles = task => openFiles(task, true, portal);
+  const teacherFiles = task => openFiles(task, false, options => teacherPortal(filters.get("section") || "today", options));
+  const studentFiles = task => openFiles(task, true, options => portal(options));
   let notes;
   let assignment;
   let homework;
@@ -355,7 +353,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     }
   }
 
-  async function teacherPortal(section) {
+  async function teacherPortal(section, { rethrow = false } = {}) {
     try {
       const data = await cabinet(true, section, filterValues());
       showTeacher(section);
@@ -382,11 +380,12 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
         })), "Заданий по этим условиям нет.");
       }
     } catch (error) {
+      if (rethrow) throw error;
       showTeacherError(error);
     }
   }
 
-  async function portal() {
+  async function portal({ rethrow = false } = {}) {
     try {
       const requested = filters.get("section");
       const section = ["lessons", "boards", "homework", "profile", "plan"].includes(requested) ? requested : "today";
@@ -446,6 +445,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       show("telegram-refresh", false);
       feedback("portal-error", "");
     } catch (error) {
+      if (rethrow) throw error;
       if (error.status === 401) requireStudent();
       else entrance("Кабинет недоступен", message(error), false, true);
     }
@@ -834,7 +834,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     }
     if (homework !== editor || !el("homework-dialog").open || editor.task !== data.id) return;
     show("homework-form", false);
-    const refresh = editor.cabinet ? () => teacherPortal("homework") : loadHomework;
+    const refresh = editor.cabinet ? options => teacherPortal("homework", options) : loadHomework;
     if (editor.cabinet) {
       el("homework-dialog").close();
       feedback("teacher-homework-status", "Задание сохранено.");
@@ -843,7 +843,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     if (control?.id === "homework-save-files") await openFiles({ id: result.id, text }, false, refresh);
   });
 
-  async function profileTab(tab) {
+  async function profileTab(tab, { rethrow = false } = {}) {
     const selected = profile;
     for (const control of document.querySelectorAll("[data-profile-tab]")) {
       control.setAttribute("aria-pressed", String(control.dataset.profileTab === tab));
@@ -869,13 +869,14 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
         renderPlan(panel, plan, data => api("/api/students/" + selected.id + "/plan", data));
         return;
       }
-      panel.replaceChildren(...items.map(item => tab === "homework" ? homeworkRow(item, { link: true, teacher: true, files: task => openFiles(task, false, () => profileTab(tab)) }) : lessonRow(item, true)));
+      panel.replaceChildren(...items.map(item => tab === "homework" ? homeworkRow(item, { link: true, teacher: true, files: task => openFiles(task, false, options => profileTab(tab, options)) }) : lessonRow(item, true)));
       if (!items.length) panel.append(node("p", tab === "homework" ? "Заданий пока нет." : "Отдельных занятий пока нет."));
       if (more) {
         const href = tab === "homework" ? "/teacher?section=homework" : "/teacher?section=lessons";
         panel.append(cabinetLink("Показать все", href + "&person=" + selected.id));
       }
     } catch (error) {
+      if (rethrow) throw error;
       if (pressed()) panel.replaceChildren(node("p", message(error), "error"));
     }
   }

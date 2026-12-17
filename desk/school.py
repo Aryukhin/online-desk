@@ -6,7 +6,7 @@ import uuid
 from datetime import date
 
 from .cabinet import cabinet_data
-from .homework_files import HomeworkFiles
+from .homework_files import HomeworkFiles, homework_status
 from .plan import save_plan
 from .protocol import TOKEN, ApiError, is_uuid, require, text_field
 from .sms import SmsError
@@ -300,16 +300,20 @@ class School:
             ).fetchall()
             homework = db.execute(
                 """SELECT h.id,h.board,h.text,h.due,h.completed,h.lesson,l.day,
-                          COALESCE(lesson_board.title,b.title) AS title
+                          COALESCE(lesson_board.title,b.title) AS title,
+                          (SELECT status FROM homework_attempts t WHERE t.homework=h.id AND t.status!='draft'
+                           ORDER BY t.submitted DESC,t.rowid DESC LIMIT 1) AS submission_status
                    FROM homework h JOIN board_students a ON a.board=h.board AND a.student=h.student
                    JOIN boards b ON b.id=h.board LEFT JOIN lessons l ON l.id=h.lesson
                    LEFT JOIN boards lesson_board ON lesson_board.id=l.id
                    WHERE h.student=? ORDER BY h.due>=? DESC, ABS(h.due-?)""",
                 (student["id"], int(time.time()), int(time.time())),
             ).fetchall()
+            homework_items = [{**dict(row), "status": homework_status(row["completed"], row["submission_status"])}
+                              for row in homework]
             return self.app.json({
                 "student": dict(student), "boards": [dict(row) for row in boards],
-                "homework": [dict(row) for row in homework], "sms": self.send_sms is not None,
+                "homework": homework_items, "sms": self.send_sms is not None,
                 "channels": {
                     "sms": self.send_sms is not None, "telegram": self.messengers.telegram is not None,
                     "whatsapp": self.messengers.whatsapp is not None,
@@ -431,7 +435,8 @@ class School:
                         FROM homework WHERE {scope} ORDER BY due DESC,id""",
                     params,
                 )
-                tasks = [dict(row) for row in rows]
+                tasks = [{**dict(row), "status": homework_status(row["completed"], row["submission_status"])}
+                         for row in rows]
                 if not teacher:
                     for task in tasks:
                         del task["reminder"]
@@ -447,14 +452,24 @@ class School:
             require(is_uuid(task))
             if action == "delete":
                 result = db.execute(f"DELETE FROM homework WHERE id=? AND {scope}", (task, *params))
+                if result.rowcount == 0:
+                    raise ApiError(404, "Домашнее задание не найдено.")
             else:
-                if db.execute("SELECT 1 FROM homework_attempts WHERE homework=? AND status='submitted'",
-                              (task,)).fetchone():
+                if assigned["archived"]:
+                    raise ApiError(409, "Аккаунт ученика удалён. Выберите действующего ученика.")
+                existing = db.execute(f"SELECT id,completed FROM homework WHERE id=? AND {scope}",
+                                      (task, *params)).fetchone()
+                if existing is None:
+                    raise ApiError(404, "Домашнее задание не найдено.")
+                latest = self.files.latest_attempt(db, task)
+                if latest is not None and latest["status"] == "submitted":
                     raise ApiError(409, "Сначала проверьте сданную работу.")
-                result = db.execute(f"UPDATE homework SET completed=? WHERE id=? AND {scope}",
-                                    (int(action == "complete"), task, *params))
-            if result.rowcount == 0:
-                raise ApiError(404, "Домашнее задание не найдено.")
+                if action == "complete":
+                    self.files.apply_status(db, task, latest, "accepted", "", None)
+                elif latest is None:
+                    self.files.apply_status(db, task, None, "assigned", "", None)
+                elif existing["completed"] or latest["status"] == "accepted":
+                    self.files.apply_status(db, task, latest, "submitted", "", None)
             return self.app.json({"id": task})
         require(text_field(text, 4000, allow_empty=True), "Описание может содержать до 4000 символов.")
         text = text.strip()
@@ -488,7 +503,8 @@ class School:
                 f"""UPDATE homework
                    SET text=?, due=?,
                        reminder=CASE WHEN due!=? THEN 'pending' ELSE reminder END,
-                       claim_at=CASE WHEN due!=? THEN NULL ELSE claim_at END
+                       claim_at=CASE WHEN due!=? THEN NULL ELSE claim_at END,
+                       revision=revision+1
                    WHERE id=? AND {scope}""",
                 (text, due, due, due, task, *params),
             )

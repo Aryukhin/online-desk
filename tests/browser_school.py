@@ -1,6 +1,9 @@
 import os
+import sqlite3
 import tempfile
+import time
 from base64 import b64encode
+from contextlib import closing
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -31,7 +34,7 @@ def homework_photo(size, image_format, *, orientation=None):
 def main():
     messages = []
     with tempfile.TemporaryDirectory() as temporary, serve(
-        Path(temporary) / "desk.sqlite3", PASSWORD, lambda *message: messages.append(message),
+        (db_path := Path(temporary) / "desk.sqlite3"), PASSWORD, lambda *message: messages.append(message),
     ) as url, sync_playwright() as p:
         browser = p.chromium.launch(channel=os.environ.get("DESK_TEST_CHANNEL") or None)
         teacher = browser.new_context(viewport={"width": 1200, "height": 780}).new_page()
@@ -170,9 +173,11 @@ def main():
         expect(student.get_by_label("Пароль преподавателя")).to_be_hidden()
         assert student.evaluate("document.documentElement.scrollWidth <= innerWidth")
         expect(student.locator("#portal-homework")).to_contain_text("Упражнение 7")
-        student.locator("#portal-homework article").filter(has_text="Упражнение 7").get_by_role(
-            "button", name="Открыть задание",
-        ).click()
+        student_task_row = student.locator("#portal-homework article").filter(has_text="Упражнение 7")
+        expect(student_task_row.locator(".homework-entry-heading .homework-status-badge")).to_have_text("Назначено")
+        student_task_row.get_by_role("button", name="Открыть задание").click()
+        expect(student.locator("#homework-card-badges .homework-status-badge")).to_have_text("Назначено")
+        expect(student.locator("#homework-status-toggle")).to_be_hidden()
         expect(student.locator("#homework-materials")).to_contain_text("Условия.pdf")
         expect(student.locator("#homework-file-picker")).to_be_visible()
         student.locator("#homework-file-picker").set_input_files({
@@ -181,6 +186,7 @@ def main():
         expect(student.locator("#homework-response-files")).to_contain_text("Решение.pdf")
         image = homework_photo((64, 180), "PNG")
         rotated = homework_photo((80, 160), "JPEG", orientation=6)
+        long_photo_name = "очень_длинное_неразрывное_имя_фотографии_решения_задания_номер_семь_страница_семь_20261216.png"
         with student.expect_file_chooser() as photo:
             student.get_by_role("button", name="Добавить фото").tap()
         photo.value.set_files([
@@ -194,18 +200,38 @@ def main():
         expect(student.locator("#homework-response-files")).to_contain_text("Фото 6.png")
         expect(student.get_by_role("button", name="Добавить фото")).to_be_enabled()
         student.locator("#homework-file-picker").set_input_files({
-            "name": "Фото 7.png", "mimeType": "image/png", "buffer": image,
+            "name": long_photo_name, "mimeType": "image/png", "buffer": image,
         })
-        expect(student.locator("#homework-response-files")).to_contain_text("Фото 7.png")
+        expect(student.locator("#homework-response-files")).to_contain_text(long_photo_name)
         expect(student.locator("#homework-response-files")).to_contain_text("Фото решения.png")
         expect(student.locator("#homework-response-files")).to_contain_text("Вторая страница.jpg")
         expect(student.locator("#homework-response-export").get_by_role(
             "button", name="Скачать фото одним PDF",
         )).to_be_visible()
         student.get_by_role("button", name="Сдать работу").click()
+        expect(student.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
         expect(student.locator("#homework-attempts")).to_contain_text("На проверке")
+        expect(student.locator("#homework-status-toggle")).to_be_hidden()
+        expected_photo_names = [
+            "Фото решения.png", "Вторая страница.jpg",
+            *[f"Фото {number}.png" for number in range(3, 7)],
+            long_photo_name,
+        ]
+        student_thumbs = student.locator("#homework-attempts .homework-photo-gallery img")
+        expect(student_thumbs).to_have_count(7)
+        assert student_thumbs.evaluate_all("imgs => imgs.map(img => img.alt)") == expected_photo_names
+        assert student_thumbs.evaluate_all("imgs => imgs.every(img => img.getAttribute('loading') === 'lazy')")
+        expect(student.locator("#homework-attempts .homework-attempt-docs")).to_contain_text("Решение.pdf")
+        assert student.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert student.locator("#homework-files-dialog").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        student.locator("#homework-attempts .homework-photo-thumb").first.click()
+        expect(student.locator("#homework-photo-dialog")).to_be_visible()
+        expect(student.locator("#homework-photo-title")).to_have_text("Фото решения.png")
+        student.wait_for_function("() => { const img = document.getElementById('homework-photo-full'); return img.complete && img.naturalWidth > 0; }")
+        student.locator("#homework-photo-dialog").get_by_role("button", name="К заданию").click()
+        expect(student.locator("#homework-photo-dialog")).to_be_hidden()
         student.locator("#homework-files-close").click()
-        expect(student.locator("#portal-homework")).to_contain_text("На проверке")
+        expect(student_task_row.locator(".homework-entry-heading .homework-status-badge")).to_have_text("На проверке")
         pdf_name = "Многостраничное задание.pdf"
         student.get_by_role("link", name="Домашние задания", exact=True).click()
         pdf_row = student.locator("#portal-homework article").filter(has_text=pdf_name)
@@ -225,9 +251,42 @@ def main():
         student.locator("#homework-files-close").click()
         teacher.goto(url + "/teacher?section=homework")
         reviewed = teacher.locator("#teacher-homework-list article").filter(has_text="Упражнение 7")
+        expect(reviewed.locator(".homework-entry-heading .homework-status-badge")).to_have_text("На проверке")
+        expect(teacher.locator("#teacher-homework-list article").filter(has_text=pdf_name).locator(
+            ".homework-entry-heading .homework-status-badge",
+        )).to_have_text("Назначено")
         reviewed.get_by_role("button", name="Открыть задание").click()
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
         expect(teacher.locator("#homework-attempts")).to_contain_text("Фото решения.png")
         expect(teacher.locator("#homework-attempts")).to_contain_text("Вторая страница.jpg")
+        expect(teacher.locator("#homework-attempts .homework-attempt-docs")).to_contain_text("Решение.pdf")
+        teacher_thumbs = teacher.locator("#homework-attempts .homework-photo-gallery img")
+        expect(teacher_thumbs).to_have_count(7)
+        assert teacher_thumbs.evaluate_all("imgs => imgs.map(img => img.alt)") == expected_photo_names
+        assert teacher_thumbs.evaluate_all("imgs => imgs.every(img => img.getAttribute('loading') === 'lazy')")
+        expect(teacher.locator("#homework-attempts .homework-photo-bar").get_by_role(
+            "button", name="Скачать фото одним PDF",
+        )).to_be_visible()
+
+        # Verify no horizontal overflow at desktop, iPad, and phone widths with photo gallery and long filename
+        for width in (390, 768, 1280):
+            teacher.set_viewport_size({"width": width, "height": 850})
+            assert teacher.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert teacher.locator("#homework-files-dialog").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        teacher.set_viewport_size({"width": 1200, "height": 780})
+
+        # Full-size in-app photo preview uses authenticated download URL and preserves gallery order
+        teacher.locator("#homework-attempts .homework-photo-thumb").first.click()
+        expect(teacher.locator("#homework-photo-dialog")).to_be_visible()
+        expect(teacher.locator("#homework-photo-title")).to_have_text("Фото решения.png")
+        expect(teacher.locator("#homework-photo-counter")).to_have_text("Фото 1 из 7")
+        teacher.wait_for_function("() => { const img = document.getElementById('homework-photo-full'); return img.complete && img.naturalWidth > 0 && img.src.includes('/api/students/homework/'); }")
+        teacher.locator("#homework-photo-next").click()
+        expect(teacher.locator("#homework-photo-title")).to_have_text("Вторая страница.jpg")
+        expect(teacher.locator("#homework-photo-counter")).to_have_text("Фото 2 из 7")
+        teacher.locator("#homework-photo-dialog").get_by_role("button", name="К заданию").click()
+        expect(teacher.locator("#homework-photo-dialog")).to_be_hidden()
+
         with teacher.expect_download() as pdf_download:
             teacher.locator("#homework-attempts").get_by_role("button", name="Скачать фото одним PDF").click()
         assert pdf_download.value.suggested_filename.endswith(".pdf")
@@ -255,7 +314,182 @@ def main():
         with teacher.expect_download() as photo_download:
             teacher.get_by_role("link", name="Скачать Фото решения.png", exact=True).click()
         assert photo_download.value.path().read_bytes() == image
+
+        # Teacher changes status directly inside homework card (no board navigation); delayed save waits for confirmation
+        teacher.evaluate("""() => {
+            const orig = window.fetch.bind(window);
+            window.__pendingBadge = null;
+            window.fetch = async (...args) => {
+                if (typeof args[0] === "string" && args[0].includes("?status")) {
+                    await new Promise(resolve => setTimeout(resolve, 150));
+                    window.__pendingBadge = document.querySelector("#homework-card-badges .homework-status-badge")?.textContent;
+                    window.fetch = orig;
+                }
+                return orig(...args);
+            };
+        }""")
+        teacher.get_by_role("button", name="Изменить статус").click()
+        assert teacher.locator("#homework-status-select option").evaluate_all("opts => opts.map(o => o.value)") == ["returned", "accepted"]
+        teacher.locator("#homework-status-select").select_option("accepted")
+        teacher.locator("#homework-status-comment").fill("Проверено")
+        teacher.get_by_role("button", name="Сохранить статус").click()
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("Принято")
+        assert teacher.evaluate("window.__pendingBadge") == "На проверке"
+        expect(reviewed.locator(".homework-entry-heading .homework-status-badge")).to_have_text("Принято")
+        expect(teacher).to_have_url(url + "/teacher?section=homework")
+
+        # Failed status save shows error and preserves last confirmed status
+        teacher.route("**/files?status", lambda route: route.fulfill(
+            status=500, content_type="application/json", body='{"error":"Временная ошибка сервера."}',
+        ))
+        teacher.get_by_role("button", name="Изменить статус").click()
+        assert teacher.locator("#homework-status-select option").evaluate_all("opts => opts.map(o => o.value)") == ["submitted", "returned"]
+        teacher.locator("#homework-status-select").select_option("submitted")
+        teacher.get_by_role("button", name="Сохранить статус").click()
+        expect(teacher.locator("#homework-status-error")).to_have_text("Временная ошибка сервера.")
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("Принято")
+        expect(reviewed.locator(".homework-entry-heading .homework-status-badge")).to_have_text("Принято")
+        teacher.unroute("**/files?status")
         teacher.locator("#homework-files-close").click()
+
+        # Reopen accepted assignment from "done" filter: aborting first cabinet refresh still retries cleanly on close
+        teacher.goto(url + "/teacher?section=homework&status=done")
+        done_row = teacher.locator("#teacher-homework-list article").filter(has_text="Упражнение 7")
+        expect(done_row.locator(".homework-entry-heading .homework-status-badge")).to_have_text("Принято")
+        done_row.get_by_role("button", name="Открыть задание").click()
+        aborted_once = {"done": False}
+        def abort_first_cabinet_get(route):
+            if not aborted_once["done"] and route.request.method == "GET":
+                aborted_once["done"] = True
+                route.abort()
+            else:
+                route.continue_()
+        teacher.route("**/api/students/cabinet?*", abort_first_cabinet_get)
+        teacher.get_by_role("button", name="Изменить статус").click()
+        teacher.locator("#homework-status-select").select_option("submitted")
+        teacher.get_by_role("button", name="Сохранить статус").click()
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
+        assert aborted_once["done"]
+        expect(teacher.locator("#entrance")).to_be_hidden()
+        teacher.locator("#homework-files-close").click()
+        expect(done_row).to_have_count(0)
+        expect(teacher.locator("#entrance")).to_be_hidden()
+        teacher.unroute("**/api/students/cabinet?*", abort_first_cabinet_get)
+
+        # Reopened assignment appears in "review" filter; return for revision with feedback and new due date
+        teacher.goto(url + "/teacher?section=homework&status=review")
+        review_row = teacher.locator("#teacher-homework-list article").filter(has_text="Упражнение 7")
+        expect(review_row.locator(".homework-entry-heading .homework-status-badge")).to_have_text("На проверке")
+        review_row.get_by_role("button", name="Открыть задание").click()
+        teacher.get_by_role("button", name="Изменить статус").click()
+        teacher.locator("#homework-status-select").select_option("returned")
+        teacher.get_by_role("button", name="Сохранить статус").click()
+        expect(teacher.locator("#homework-status-error")).to_have_text("Укажите комментарий для доработки.")
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
+        teacher.locator("#homework-status-comment").fill("Исправьте знак в ответе")
+        revised_due = (datetime.now() + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M")
+        teacher.locator("#homework-status-due").fill(revised_due)
+        teacher.get_by_role("button", name="Сохранить статус").click()
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("На доработке")
+        expect(teacher.locator("#homework-attempts")).to_contain_text("Проверено")
+        expect(teacher.locator("#homework-attempts")).to_contain_text("Исправьте знак в ответе")
+        expect(teacher.locator("#homework-attempts .homework-photo-gallery img")).to_have_count(7)
+        expect(review_row).to_have_count(0)
+        teacher.locator("#homework-files-close").click()
+
+        # Overdue stays separate from review status in both teacher and student cabinets
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE homework SET due=? WHERE text='Упражнение 7'", (int(time.time()) - 3600,))
+        teacher.goto(url + "/teacher?section=homework&status=overdue")
+        overdue_row = teacher.locator("#teacher-homework-list article").filter(has_text="Упражнение 7")
+        expect(overdue_row.locator(".homework-entry-heading .homework-status-badge")).to_have_text("На доработке")
+        expect(overdue_row.locator(".homework-entry-heading .homework-overdue-badge")).to_have_text("Срок прошёл")
+        overdue_row.get_by_role("button", name="Открыть задание").click()
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("На доработке")
+        expect(teacher.locator("#homework-card-badges .homework-overdue-badge")).to_have_text("Срок прошёл")
+        teacher.locator("#homework-files-close").click()
+
+        student.reload()
+        student_overdue = student.locator("#portal-homework article").filter(has_text="Упражнение 7")
+        expect(student_overdue.locator(".homework-entry-heading .homework-status-badge")).to_have_text("На доработке")
+        expect(student_overdue.locator(".homework-entry-heading .homework-overdue-badge")).to_have_text("Срок прошёл")
+        student_overdue.get_by_role("button", name="Открыть задание").click()
+        expect(student.locator("#homework-card-badges .homework-status-badge")).to_have_text("На доработке")
+        expect(student.locator("#homework-card-badges .homework-overdue-badge")).to_have_text("Срок прошёл")
+        expect(student.locator("#homework-attempts")).to_contain_text("Исправьте знак в ответе")
+        expect(student.locator("#homework-status-toggle")).to_be_hidden()
+
+        # Submit a second attempt with its own photo gallery and long notes to verify multi-gallery + below-fold lazy deferral
+        with student.expect_file_chooser() as photo2:
+            student.get_by_role("button", name="Добавить фото").tap()
+        photo2.value.set_files([
+            {"name": "Доработка 1.png", "mimeType": "image/png", "buffer": image},
+            {"name": "Доработка 2.jpg", "mimeType": "image/jpeg", "buffer": rotated},
+        ])
+        expect(student.locator("#homework-response-files")).to_contain_text("Доработка 2.jpg")
+        student.locator("#homework-answer").fill("\n".join(f"Шаг проверки {i}" for i in range(1, 140)))
+        student.get_by_role("button", name="Сдать работу").click()
+        expect(student.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
+        expect(student.locator("#homework-attempts .homework-attempt")).to_have_count(2)
+        student.locator("#homework-files-close").click()
+
+        # Teacher opens card with 2 submitted galleries; second gallery stays below fold until scrolled
+        teacher_photo_requests = []
+        teacher.on("request", lambda req: teacher_photo_requests.append(req.url) if "/api/students/homework/" in req.url and "/files/" in req.url else None)
+        teacher.set_viewport_size({"width": 390, "height": 640})
+        teacher.goto(url + "/teacher?section=homework")
+        reviewed_multi = teacher.locator("#teacher-homework-list article").filter(has_text="Упражнение 7")
+        reviewed_multi.get_by_role("button", name="Открыть задание").click()
+        attempts = teacher.locator("#homework-attempts .homework-attempt")
+        expect(attempts).to_have_count(2)
+        expect(attempts.nth(0).locator(".homework-photo-gallery img")).to_have_count(7)
+        expect(attempts.nth(1).locator(".homework-photo-gallery img")).to_have_count(2)
+        assert attempts.nth(0).locator(".homework-photo-gallery img").evaluate_all("imgs => imgs.map(img => img.alt)") == expected_photo_names
+        assert attempts.nth(1).locator(".homework-photo-gallery img").evaluate_all("imgs => imgs.map(img => img.alt)") == ["Доработка 1.png", "Доработка 2.jpg"]
+        expect(attempts.nth(0).locator(".homework-photo-bar").get_by_role("button", name="Скачать фото одним PDF")).to_be_visible()
+        expect(attempts.nth(1).locator(".homework-photo-bar").get_by_role("button", name="Скачать фото одним PDF")).to_be_visible()
+        first_thumb = attempts.nth(0).locator(".homework-photo-gallery img").first
+        second_attempt_imgs = attempts.nth(1).locator(".homework-photo-gallery img")
+        teacher.wait_for_function("el => el.complete && el.naturalWidth > 0", arg=first_thumb.element_handle())
+        second_urls = second_attempt_imgs.evaluate_all("imgs => imgs.map(img => img.src)")
+        assert not any(photo_url in teacher_photo_requests for photo_url in second_urls), (second_urls, teacher_photo_requests)
+        second_attempt_imgs.first.scroll_into_view_if_needed()
+        teacher.wait_for_function(
+            "imgs => imgs.every(img => img.complete && img.naturalWidth > 0)",
+            arg=attempts.nth(1).locator(".homework-photo-gallery").evaluate_handle("el => [...el.querySelectorAll('img')]"),
+        )
+        assert all(photo_url in teacher_photo_requests for photo_url in second_urls)
+        attempts.nth(1).locator(".homework-photo-thumb").first.click()
+        expect(teacher.locator("#homework-photo-dialog")).to_be_visible()
+        expect(teacher.locator("#homework-photo-title")).to_have_text("Доработка 1.png")
+        expect(teacher.locator("#homework-photo-counter")).to_have_text("Фото 1 из 2")
+        teacher.locator("#homework-photo-dialog").get_by_role("button", name="К заданию").click()
+        assert teacher.locator("#homework-files-dialog").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        # Stale legacy review button in another tab after accept + reopen is rejected with 409
+        teacher_tab_b = teacher.context.new_page()
+        try:
+            teacher_tab_b.goto(url + "/teacher?section=homework")
+            tab_b_row = teacher_tab_b.locator("#teacher-homework-list article").filter(has_text="Упражнение 7")
+            tab_b_row.get_by_role("button", name="Открыть задание").click()
+            teacher_tab_b.get_by_role("button", name="Изменить статус").click()
+            teacher_tab_b.locator("#homework-status-select").select_option("accepted")
+            teacher_tab_b.get_by_role("button", name="Сохранить статус").click()
+            expect(teacher_tab_b.locator("#homework-card-badges .homework-status-badge")).to_have_text("Принято")
+            teacher_tab_b.get_by_role("button", name="Изменить статус").click()
+            teacher_tab_b.locator("#homework-status-select").select_option("submitted")
+            teacher_tab_b.get_by_role("button", name="Сохранить статус").click()
+            expect(teacher_tab_b.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
+            teacher_tab_b.locator("#homework-files-close").click()
+        finally:
+            teacher_tab_b.close()
+        teacher.locator("#homework-accept").click()
+        expect(teacher.locator("#homework-file-error")).to_have_text("Статус задания уже изменился. Обновите карточку.")
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
+
+        teacher.locator("#homework-files-close").click()
+        teacher.set_viewport_size({"width": 1200, "height": 780})
+
+        teacher.goto(url + "/teacher?section=homework")
         row = teacher.locator("#teacher-homework-list article").filter(has_text=pdf_name)
         teacher.once("dialog", lambda dialog: dialog.dismiss())
         row.get_by_role("button", name="Удалить").click()

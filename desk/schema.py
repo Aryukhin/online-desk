@@ -1,4 +1,4 @@
-DATABASE_VERSION = 8
+DATABASE_VERSION = 9
 
 SCHOOL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -130,5 +130,9 @@ MIGRATIONS = {
             data BLOB NOT NULL
         );
         CREATE INDEX homework_files_task ON homework_files(homework);
+    """,
+    9: """
+        ALTER TABLE homework ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE homework_attempts ADD COLUMN review_due INTEGER;
     """,
 }
