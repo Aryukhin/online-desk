@@ -472,6 +472,57 @@ class DeskTests(unittest.TestCase):
         self.teacher.call(self.path + "/preview", {"id": shape_id, "item": arrow})
         self.assertEqual(self.sync(self.guest)["previews"], [{"id": shape_id, "value": arrow}])
 
+    def test_image_pinned_validation_persistence_and_undo_redo(self):
+        src = "data:image/png;base64,iVBORw0KGgo="
+        unpinned_op = put({"type": "image", "x": 10, "y": 20, "w": 120, "h": 80, "src": src})
+        self.assertEqual(self.op(unpinned_op)["status"], "applied")
+        stored_unpinned = self.sync()["objects"][0]
+        self.assertNotIn("pinned", stored_unpinned["value"])
+        asset = stored_unpinned["value"]["asset"]
+
+        # Pin via ordinary revision-checked put with asset reference.
+        pin_op = put({**stored_unpinned["value"], "pinned": True}, unpinned_op["object"], unpinned_op["id"])
+        self.assertEqual(self.op(pin_op)["status"], "applied")
+        self.assertEqual(self.op(put({**stored_unpinned["value"], "pinned": False}, unpinned_op["object"], unpinned_op["id"]))["status"], "conflict")
+        stored_pinned = self.sync()["objects"][0]
+        self.assertIs(stored_pinned["value"]["pinned"], True)
+
+        # Undo and redo toggle pinned cleanly.
+        undone = self.undo()
+        self.assertEqual(undone["status"], "applied")
+        self.assertNotIn("pinned", undone["change"]["value"])
+        redone = self.redo()
+        self.assertEqual(redone["status"], "applied")
+        self.assertIs(redone["change"]["value"]["pinned"], True)
+
+        # Explicit pinned=True with src and explicit pinned=False with asset are preserved; omitted stays omitted.
+        src_pinned = put({"type": "image", "x": 30, "y": 40, "w": 100, "h": 60, "src": src, "pinned": True})
+        asset_false = put({"type": "image", "x": 50, "y": 60, "w": 100, "h": 60, "asset": asset, "pinned": False})
+        asset_omitted = put({"type": "image", "x": 70, "y": 80, "w": 100, "h": 60, "asset": asset})
+        for op in (src_pinned, asset_false, asset_omitted):
+            self.assertEqual(self.op(op)["status"], "applied")
+        by_id = {item["id"]: item["value"] for item in self.sync()["objects"]}
+        self.assertIs(by_id[src_pinned["object"]]["pinned"], True)
+        self.assertIs(by_id[asset_false["object"]]["pinned"], False)
+        self.assertNotIn("pinned", by_id[asset_omitted["object"]])
+
+        # Non-boolean pinned values must be rejected with 400.
+        for bad in (None, 1, 0, "true", "false", [], {}):
+            self.assert_http(400, lambda bad=bad: self.op(put({"type": "image", "x": 0, "y": 0, "w": 50, "h": 50, "asset": asset, "pinned": bad})))
+            self.assert_http(400, lambda bad=bad: self.op(put({"type": "image", "x": 0, "y": 0, "w": 50, "h": 50, "src": src, "pinned": bad})))
+
+        # Pinned state persists across backup and restore.
+        restored_path = self.directory / "pinned-restored" / "desk.sqlite3"
+        backup(self.database, restored_path)
+        with serve(restored_path) as restored:
+            teacher = Client(restored)
+            teacher.call("/api/login", {"password": PASSWORD})
+            restored_by_id = {item["id"]: item["value"] for item in teacher.call(self.path + "/sync")["objects"]}
+            self.assertIs(restored_by_id[unpinned_op["object"]]["pinned"], True)
+            self.assertIs(restored_by_id[src_pinned["object"]]["pinned"], True)
+            self.assertIs(restored_by_id[asset_false["object"]]["pinned"], False)
+            self.assertNotIn("pinned", restored_by_id[asset_omitted["object"]])
+
     def test_presence_cursors_laser_follow_and_saved_view(self):
         box = {"left": 100, "top": 200, "right": 900, "bottom": 700}
         follow_id = identity()

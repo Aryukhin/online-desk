@@ -6,6 +6,7 @@ import * as storage from "./storage.js";
 
 const el = (id) => document.getElementById(id);
 const show = (target, visible = true) => { el(target).hidden = !visible; };
+const isPinnedImage = (value) => value?.type === "image" && value.pinned === true;
 const feedback = (target, text) => {
   el(target).textContent = text;
   show(target, Boolean(text));
@@ -305,6 +306,7 @@ class Workspace {
   constructor(id, mode, token) {
     Object.assign(this, {
       id, guest: mode === "guest", student: mode === "student", teacher: mode === "teacher", token, endpoint: "/api/boards/" + id, cursor: null,
+      resume: null, resumeBoard: null, resumeIdentity: null, hasServerBase: false,
       base: new Map(), observed: new Map(), queue: [], previews: [], cursors: [], lasers: [],
       connected: false, saving: false, stopped: false, shown: false,
       localWrites: 0, previewWait: 0, presenceWait: 0, cameraSaveTimer: 0,
@@ -326,10 +328,7 @@ class Workspace {
       this.cacheKey = key ? this.id + ":" + key : null;
       await this.loadQueue();
     }
-    this.socket = new BoardSocket(this.endpoint + "/ws", {
-      type: "hello", client: this.client, role: this.guest ? "guest" : this.student ? "student" : "teacher",
-      invite: this.guest ? this.token : undefined,
-    }, {
+    this.socket = new BoardSocket(this.endpoint + "/ws", () => this.buildHello(), {
       state: (state, current) => this.receiveState(state, current),
       offline: () => void this.onDisconnect(),
       error: (error) => this.deny(error),
@@ -354,6 +353,27 @@ class Workspace {
     window.addEventListener("offline", () => this.socket.offline());
     window.addEventListener("online", () => this.socket.resume());
     this.socket.start();
+  }
+
+  identityKey() {
+    const role = this.guest ? "guest" : this.student ? "student" : "teacher";
+    return `${this.id}:${role}:${this.scope || ""}`;
+  }
+
+  buildHello() {
+    const hello = {
+      type: "hello",
+      client: this.client,
+      role: this.guest ? "guest" : this.student ? "student" : "teacher",
+    };
+    if (this.guest) hello.invite = this.token;
+    if (this.hasServerBase && Number.isInteger(this.cursor) && this.cursor >= 0
+        && typeof this.resume === "string" && this.resume
+        && this.resumeBoard === this.id && this.resumeIdentity === this.identityKey()) {
+      hello.cursor = this.cursor;
+      hello.resume = this.resume;
+    }
+    return hello;
   }
 
   async loadQueue() {
@@ -441,7 +461,7 @@ class Workspace {
     const opening = !this.shown;
     this.connected = true;
     const titleChanged = state.title !== this.title;
-    const changed = this.accept(state);
+    const changed = this.accept(state, true);
     this.ready();
     if (reconnecting) this.canvas.retryImages();
     this.applyInitialView(state.view);
@@ -475,7 +495,7 @@ class Workspace {
       const saved = await storage.snapshot(this.cacheKey).catch(() => null);
       if (this.connected || this.stopped) return;
       if (saved && !this.shown) {
-        this.accept(saved);
+        this.accept(saved, false);
         this.ready();
         this.applyInitialView(null);
       }
@@ -521,6 +541,11 @@ class Workspace {
     if (![401, 403, 404, 422].includes(error.status)) return false;
     this.stopped = true;
     this.connected = false;
+    this.hasServerBase = false;
+    this.cursor = null;
+    this.resume = null;
+    this.resumeBoard = null;
+    this.resumeIdentity = null;
     clearTimeout(this.cacheTimer);
     this.cacheTimer = null;
     this.socket?.suspend();
@@ -555,19 +580,32 @@ class Workspace {
     return true;
   }
 
-  accept(state) {
+  accept(state, fromServer = false) {
     let changed = Boolean(state.objects);
     if (state.objects) {
       this.base = new Map(state.objects.map((item) => [item.id, item]));
       this.observed.clear();
-    } else {
+      if (fromServer) this.hasServerBase = true;
+    } else if (Array.isArray(state.events)) {
       for (const event of state.events) {
         const applied = this.apply(event);
         // The ack will reconcile the operation with the optimistic queue.
         if (applied && event.id !== this.queue[0]?.op.id) changed = true;
       }
     }
-    if (state.cursor !== undefined) this.cursor = state.cursor;
+    if (fromServer) {
+      if (Number.isInteger(state.cursor) && state.cursor >= 0) this.cursor = state.cursor;
+      if (this.hasServerBase && Number.isInteger(state.cursor) && state.cursor >= 0
+          && typeof state.resume === "string" && state.resume) {
+        this.resume = state.resume;
+        this.resumeBoard = this.id;
+        this.resumeIdentity = this.identityKey();
+      } else {
+        this.resume = null;
+        this.resumeBoard = null;
+        this.resumeIdentity = null;
+      }
+    }
     this.participants = state.participants;
     this.title = state.title;
     this.root = state.root || this.root || this.id;
@@ -651,9 +689,17 @@ class Workspace {
       eraseMany: (ids) => this.eraseIds(ids),
       text: (point, item) => this.openInlineText(point, item),
       selected: (items) => {
-        el("erase").disabled = !items.length;
+        el("erase").disabled = !items.some(({ value }) => !isPinnedImage(value));
         el("copy-selection").disabled = !items.some(({ value }) => value.type !== "image");
         el("edit-selected").disabled = !(items.length === 1 && items[0].value.type === "text");
+        const pinButton = el("pin-image");
+        const singleImage = items.length === 1 && items[0].value.type === "image" ? items[0] : null;
+        const pinned = Boolean(singleImage && isPinnedImage(singleImage.value));
+        pinButton.hidden = !singleImage;
+        pinButton.disabled = !singleImage;
+        pinButton.setAttribute("aria-pressed", String(pinned));
+        pinButton.querySelector(".pin-label").textContent = pinned ? "Открепить" : "Закрепить";
+        pinButton.title = pinned ? "Открепить изображение, чтобы перемещать или удалять" : "Закрепить изображение на фоне";
       },
       zoomed: (scale) => { el("zoom-reset").textContent = Math.round(scale * 100) + "%"; },
       cameraMoved: () => this.scheduleCameraSave(),
@@ -784,7 +830,8 @@ class Workspace {
     for (const item of ordered) {
       const old = entries.next().value;
       if (old?.id !== item.id || old.revision !== item.revision ||
-          (item.value.type === "image" && old.value.asset !== item.value.asset)) {
+          (item.value.type === "image" && (old.value.asset !== item.value.asset
+            || Boolean(old.value.pinned) !== Boolean(item.value.pinned)))) {
         sceneChanged = true;
       }
     }
@@ -1004,7 +1051,9 @@ class Workspace {
   }
 
   eraseIds(ids) {
-    const items = ids.map((id) => this.canvas.objects.get(id)).filter(Boolean);
+    const items = ids
+      .map((id) => this.canvas.objects.get(id))
+      .filter((item) => item && !isPinnedImage(item.value));
     if (!items.length) return;
     if (items.length === 1) {
       this.record("delete", { object: items[0].id, expected: items[0].revision });
@@ -1056,6 +1105,17 @@ class Workspace {
 
   removeSelection() {
     this.eraseIds([...this.canvas.selection]);
+  }
+
+  togglePinSelectedImage() {
+    if (this.canvas.selection.size !== 1) return;
+    const [id] = this.canvas.selection;
+    const item = this.canvas.objects.get(id);
+    if (!item || item.value.type !== "image") return;
+    const value = { ...item.value };
+    if (isPinnedImage(value)) delete value.pinned;
+    else value.pinned = true;
+    this.record("put", { object: item.id, expected: item.revision, value });
   }
 
   recolorSelection(color) {
@@ -1279,6 +1339,7 @@ class Workspace {
     el("copy-selection").onclick = () => this.copySelection();
     el("paste-selection").onclick = () => this.pasting ? this.cancelPaste() : this.startPaste();
     el("erase").onclick = () => this.removeSelection();
+    el("pin-image").onclick = () => this.togglePinSelectedImage();
     el("edit-selected").onclick = () => {
       if (this.canvas.selection.size !== 1) return;
       const [id] = this.canvas.selection;

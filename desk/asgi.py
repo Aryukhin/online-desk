@@ -32,6 +32,8 @@ class LiveBoard:
         self.connection = str(uuid.uuid4())
         self.actor = None
         self.cursor = None
+        self.generation = None
+        self.resume = None
         self.previews = {}
         self.last_live = None
         self.send_lock = asyncio.Lock()
@@ -67,6 +69,8 @@ class LiveBoard:
             require(isinstance(token, str) and TOKEN.fullmatch(token))
             self.credentials["HTTP_AUTHORIZATION"] = "Bearer " + token
         self.actor = await asyncio.to_thread(self.web.socket_join, self.credentials, self.board, self.connection)
+        if "cursor" in hello or "resume" in hello:
+            self.resume = (hello.get("cursor"), hello.get("resume"))
 
     def preview_patch(self, previews):
         following = {}
@@ -92,8 +96,9 @@ class LiveBoard:
         while True:
             await self.changed.wait()
             self.changed.clear()
-            state, more = await asyncio.to_thread(
-                self.web.socket_state, self.credentials, self.board, self.connection, self.cursor,
+            resume, self.resume = self.resume, None
+            state, more, generation = await asyncio.to_thread(
+                self.web.socket_state, self.credentials, self.board, self.connection, self.cursor, resume, self.generation,
             )
             state.pop("live")
             patch = self.preview_patch(state.pop("previews"))
@@ -102,6 +107,7 @@ class LiveBoard:
                 await self.send_json({"type": "state", "state": state, "preview": patch})
                 self.last_live = live
             self.cursor = state["cursor"]
+            self.generation = generation
             if more:
                 self.changed.set()
 

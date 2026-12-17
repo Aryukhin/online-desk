@@ -1052,6 +1052,413 @@ def check_stylus_sync_resilience(browser, url):
     guest_context.close()
 
 
+def check_ws_delta_reconnect(browser, url):
+    teacher_context = browser.new_context(viewport={"width": 1200, "height": 780})
+    guest_context = browser.new_context(viewport={"width": 1200, "height": 780})
+    teacher = teacher_context.new_page()
+    guest = guest_context.new_page()
+    errors = []
+    teacher.on("pageerror", lambda error: errors.append(str(error)))
+    guest.on("pageerror", lambda error: errors.append(str(error)))
+
+    teacher_sockets = []
+    guest_sockets = []
+
+    def track(store):
+        def on_socket(socket):
+            entry = {"sent": [], "recv": []}
+            store.append(entry)
+            socket.on("framesent", lambda payload: entry["sent"].append(json.loads(payload)))
+            socket.on("framereceived", lambda payload: entry["recv"].append(json.loads(payload)))
+        return on_socket
+
+    teacher.on("websocket", track(teacher_sockets))
+    guest.on("websocket", track(guest_sockets))
+
+    teacher.goto(url + "/teacher")
+    teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
+    teacher.get_by_role("button", name="Войти").click()
+    teacher.get_by_role("link", name="Мои доски").click()
+    teacher.get_by_role("button", name="Новая доска").click()
+    teacher.get_by_label("Название", exact=True).fill("Дельта-синхронизация")
+    teacher.get_by_role("button", name="Сохранить", exact=True).click()
+    saved(teacher)
+    board = urlparse(teacher.url).path.split("/")[-1]
+    teacher.get_by_role("button", name="Ссылка ученику").click()
+    invite_url = teacher.get_by_label("Адрес доски").input_value()
+    teacher.get_by_role("button", name="Закрыть").click()
+    guest.goto(invite_url)
+    saved(guest)
+
+    # Initial hello must not send cursor/resume; server returns full snapshot at cursor 0.
+    first_hello = next(f for f in teacher_sockets[-1]["sent"] if f["type"] == "hello")
+    first_state = next(f["state"] for f in teacher_sockets[-1]["recv"] if f["type"] == "state")
+    assert "cursor" not in first_hello and "resume" not in first_hello, first_hello
+    assert "objects" in first_state and first_state["cursor"] == 0 and first_state.get("resume"), first_state
+
+    # Reconnect at cursor 0 (empty board at head): delta-only empty events, no objects.
+    before_count = len(teacher_sockets)
+    teacher_context.set_offline(True)
+    expect(teacher.locator("#status")).to_have_text("Нет связи")
+    teacher_context.set_offline(False)
+    saved(teacher)
+    assert len(teacher_sockets) > before_count
+    zero_hello = next(f for f in teacher_sockets[-1]["sent"] if f["type"] == "hello")
+    zero_state = next(f["state"] for f in teacher_sockets[-1]["recv"] if f["type"] == "state")
+    assert zero_hello.get("cursor") == 0 and zero_hello.get("resume") == first_state["resume"], zero_hello
+    assert "objects" not in zero_state and zero_state.get("events") == [] and zero_state["cursor"] == 0, zero_state
+
+    # Draw stroke 1, then drop before ack on stroke 2 while guest commits stroke 3 and holds live preview stroke 5.
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    teacher.get_by_label("Толщина пера").select_option("8")
+    draw(teacher, (340, 180), (440, 180))
+    saved(teacher)
+    pixel(guest, (390, 180), "#275fe5")
+
+    cursor_before_drop = next(
+        f["state"]["cursor"] for f in reversed(teacher_sockets[-1]["recv"]) if f["type"] == "state"
+    )
+    original_send = LiveBoard.send_json
+    dropped = threading.Event()
+
+    async def drop_teacher_ack(self, message):
+        if (self.actor or "").startswith("teacher:") and not dropped.is_set():
+            if message["type"] == "state":
+                return
+            if message["type"] == "ack":
+                dropped.set()
+                raise Disconnected()
+        return await original_send(self, message)
+
+    with patch.object(LiveBoard, "send_json", drop_teacher_ack):
+        draw(teacher, (340, 240), (440, 240))
+        assert dropped.wait(5), "Server did not drop socket before ack"
+        teacher_context.set_offline(True)
+    expect(teacher.locator("#status")).to_have_text(re.compile("^(Офлайн|Нет связи) · 1$"), timeout=7000)
+    pixel(guest, (390, 240), "#275fe5")
+
+    guest.get_by_role("button", name="Перо", exact=True).click()
+    guest.get_by_role("button", name="Зелёный", exact=True).click()
+    guest.get_by_label("Толщина пера").select_option("8")
+    draw(guest, (680, 180), (780, 180))
+    saved(guest)
+
+    # Teacher draws an offline stroke while disconnected.
+    draw(teacher, (340, 300), (440, 300))
+    queued_ops(teacher, board, 2)
+
+    # Guest starts a live preview stroke (held down) right before teacher reconnects.
+    draw(guest, (680, 260), (780, 260), release=False)
+    before_reconnect = len(teacher_sockets)
+    teacher_context.set_offline(False)
+    saved(teacher)
+    pixel(teacher, (730, 260), "#14795c")
+    guest.mouse.up()
+    saved(guest)
+    verify(teacher, board, lambda data: len(data["objects"]) == 5)
+    verify(guest, board, lambda data: len(data["objects"]) == 5)
+
+    assert len(teacher_sockets) > before_reconnect
+    reconn_hello = next(f for f in teacher_sockets[-1]["sent"] if f["type"] == "hello")
+    reconn_first = next(f for f in teacher_sockets[-1]["recv"] if f["type"] == "state")
+    assert reconn_hello.get("cursor") == cursor_before_drop and cursor_before_drop >= 1, reconn_hello
+    assert isinstance(reconn_hello.get("resume"), str) and reconn_hello["resume"], reconn_hello
+    assert "objects" not in reconn_first["state"], reconn_first["state"]
+    reconn_events = reconn_first["state"].get("events", [])
+    assert len(reconn_events) >= 2, reconn_first["state"]
+    assert [ev["seq"] for ev in reconn_events] == list(range(reconn_hello["cursor"] + 1, reconn_first["state"]["cursor"] + 1)), reconn_first["state"]
+    assert reconn_first["state"]["participants"] == 2
+    assert reconn_first["preview"]["replace"], reconn_first["preview"]
+
+    # Guest delta reconnect + follow notification still work seamlessly.
+    guest_before = len(guest_sockets)
+    guest_context.set_offline(True)
+    expect(guest.locator("#status")).to_have_text("Нет связи")
+    guest_context.set_offline(False)
+    saved(guest)
+    assert len(guest_sockets) > guest_before
+    guest_hello = next(f for f in guest_sockets[-1]["sent"] if f["type"] == "hello")
+    guest_first = next(f["state"] for f in guest_sockets[-1]["recv"] if f["type"] == "state")
+    assert isinstance(guest_hello.get("cursor"), int) and guest_hello.get("resume"), guest_hello
+    assert "objects" not in guest_first and guest_first.get("events") == [], guest_first
+    teacher.locator("#follow-me").click()
+    expect(guest.locator("#board-notice")).to_contain_text("Преподаватель показал свой экран")
+
+    # Corrupted/stale resume token falls back cleanly to a full snapshot, then subsequent reconnect uses delta sync again.
+    teacher.evaluate("""() => {
+        const origSend = WebSocket.prototype.send;
+        let armed = true;
+        WebSocket.prototype.send = function(data) {
+            if (armed && typeof data === "string") {
+                try {
+                    const parsed = JSON.parse(data);
+                    if (parsed.type === "hello" && parsed.resume) {
+                        armed = false;
+                        parsed.resume = "stale-invalid-resume-token";
+                        return origSend.call(this, JSON.stringify(parsed));
+                    }
+                } catch {}
+            }
+            return origSend.call(this, data);
+        };
+    }""")
+    before_fallback = len(teacher_sockets)
+    teacher_context.set_offline(True)
+    expect(teacher.locator("#status")).to_have_text("Нет связи")
+    teacher_context.set_offline(False)
+    saved(teacher)
+    assert len(teacher_sockets) > before_fallback
+    fb_hello = next(f for f in teacher_sockets[-1]["sent"] if f["type"] == "hello")
+    fb_state = next(f["state"] for f in teacher_sockets[-1]["recv"] if f["type"] == "state")
+    assert fb_hello.get("resume") == "stale-invalid-resume-token", fb_hello
+    assert "objects" in fb_state and len(fb_state["objects"]) == 5 and "events" not in fb_state, fb_state
+
+    before_recovered = len(teacher_sockets)
+    teacher_context.set_offline(True)
+    expect(teacher.locator("#status")).to_have_text("Нет связи")
+    teacher_context.set_offline(False)
+    saved(teacher)
+    assert len(teacher_sockets) > before_recovered
+    rec_hello = next(f for f in teacher_sockets[-1]["sent"] if f["type"] == "hello")
+    rec_state = next(f["state"] for f in teacher_sockets[-1]["recv"] if f["type"] == "state")
+    assert rec_hello.get("resume") == fb_state["resume"], rec_hello
+    assert "objects" not in rec_state and rec_state.get("events") == [], rec_state
+
+    # Offline reload from IndexedDB cache must not echo cursor/resume before receiving server state.
+    teacher.wait_for_function("""async (boardId) => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("boards").objectStore("boards").getAllKeys();
+            r.onsuccess = () => {
+                db.close();
+                resolve(r.result.some((key) => String(key).startsWith(boardId + ":")));
+            };
+        });
+    }""", arg=board, timeout=7000)
+    teacher_context.set_offline(True)
+    teacher.reload(wait_until="domcontentloaded")
+    expect(teacher.locator("#status")).to_have_text(re.compile("^(Офлайн|Нет связи)$"), timeout=10000)
+    before_cache_online = len(teacher_sockets)
+    teacher_context.set_offline(False)
+    saved(teacher)
+    assert len(teacher_sockets) > before_cache_online
+    cache_hello = next(f for f in teacher_sockets[-1]["sent"] if f["type"] == "hello")
+    cache_state = next(f["state"] for f in teacher_sockets[-1]["recv"] if f["type"] == "state")
+    assert "cursor" not in cache_hello and "resume" not in cache_hello, cache_hello
+    assert "objects" in cache_state and len(cache_state["objects"]) == 5, cache_state
+
+    assert not errors, errors
+    teacher_context.close()
+    guest_context.close()
+
+
+def check_image_pinning(browser, url):
+    teacher_context = browser.new_context(viewport={"width": 1200, "height": 780}, has_touch=True)
+    guest_context = browser.new_context(viewport={"width": 1200, "height": 780})
+    teacher = teacher_context.new_page()
+    guest = guest_context.new_page()
+    cdp = teacher_context.new_cdp_session(teacher)
+    errors = []
+    teacher.on("pageerror", lambda error: errors.append(str(error)))
+    guest.on("pageerror", lambda error: errors.append(str(error)))
+
+    teacher.goto(url + "/teacher")
+    teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
+    teacher.get_by_role("button", name="Войти").click()
+    teacher.get_by_role("link", name="Мои доски").click()
+    teacher.get_by_role("button", name="Новая доска").click()
+    teacher.get_by_label("Название", exact=True).fill("Закрепление фото")
+    teacher.get_by_role("button", name="Сохранить", exact=True).click()
+    saved(teacher)
+    board = urlparse(teacher.url).path.split("/")[-1]
+    teacher.get_by_role("button", name="Ссылка ученику").click()
+    invite_url = teacher.get_by_label("Адрес доски").input_value()
+    teacher.get_by_role("button", name="Закрыть").click()
+    guest.goto(invite_url)
+    saved(guest)
+
+    # Draw a red stroke across the center BEFORE uploading the image.
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Красный", exact=True).click()
+    teacher.get_by_label("Толщина пера").select_option("8")
+    draw(teacher, (520, 350), (680, 350))
+    saved(teacher)
+    pixel(teacher, (600, 350), "#c53947")
+
+    # Upload an orange PNG centered over the red stroke; unpinned image covers the earlier stroke.
+    png = teacher.evaluate("""() => {
+        const image = document.createElement("canvas");
+        image.width = 240;
+        image.height = 160;
+        const ctx = image.getContext("2d");
+        ctx.fillStyle = "#e89f26";
+        ctx.fillRect(0, 0, image.width, image.height);
+        return image.toDataURL().split(",")[1];
+    }""")
+    teacher.locator("#image-file").set_input_files({"name": "problem.png", "mimeType": "image/png", "buffer": b64decode(png)})
+    verify(teacher, board, lambda data: any(obj["value"]["type"] == "image" for obj in data["objects"]))
+    verify(guest, board, lambda data: any(obj["value"]["type"] == "image" for obj in data["objects"]))
+    saved(teacher)
+
+    def get_image(page):
+        return next(obj["value"] for obj in state(page, board)["objects"] if obj["value"]["type"] == "image")
+
+    img = get_image(teacher)
+    x, y, w, h = img["x"], img["y"], img["w"], img["h"]
+    assert not img.get("pinned")
+    pixel(teacher, (600, 350), "#e89f26")
+    expect(teacher.locator("#pin-image")).to_be_hidden()
+
+    # Select image -> pin button appears ("Закрепить") -> pin it.
+    teacher.get_by_role("button", name="Выбор", exact=True).click()
+    teacher.mouse.click(*canvas_point(teacher, x + 30, y + 30))
+    pin_btn = teacher.locator("#pin-image")
+    expect(pin_btn).to_be_visible()
+    expect(pin_btn).to_have_text("📌Закрепить")
+    expect(pin_btn).to_have_attribute("aria-pressed", "false")
+    expect(teacher.locator("#erase")).to_be_enabled()
+    teacher.get_by_role("button", name="Закрепить", exact=True).click()
+    expect(pin_btn).to_have_attribute("aria-pressed", "true")
+    expect(teacher.get_by_role("button", name="Открепить", exact=True)).to_be_visible()
+    expect(teacher.locator("#erase")).to_be_disabled()
+    saved(teacher)
+    verify(guest, board, lambda data: any(obj["value"]["type"] == "image" and obj["value"].get("pinned") is True for obj in data["objects"]))
+
+    # Pinned image now renders beneath the earlier red stroke on both clients.
+    pixel(teacher, (600, 350), "#c53947")
+    pixel(guest, (600, 350), "#c53947")
+
+    # Persistence across reload.
+    teacher.reload()
+    saved(teacher)
+    assert get_image(teacher).get("pinned") is True
+    pixel(teacher, (600, 350), "#c53947")
+
+    # Draw two blue strokes over the pinned image.
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    teacher.get_by_label("Толщина пера").select_option("8")
+    draw(teacher, (x + 35, y + 30), (x + 115, y + 30))
+    draw(teacher, (x + 35, y + 130), (x + 115, y + 130))
+    saved(teacher)
+    pixel(teacher, (x + 75, y + 30), "#275fe5")
+    pixel(teacher, (x + 75, y + 130), "#275fe5")
+
+    # Marquee drag starting INSIDE the pinned image selects stroke 1 without moving the image.
+    teacher.get_by_role("button", name="Выбор", exact=True).click()
+    draw(teacher, (x + 15, y + 12), (x + 135, y + 50))
+    expect(pin_btn).to_be_hidden()
+    expect(teacher.locator("#erase")).to_be_enabled()
+    # Additive Shift+marquee starting over the pinned image adds stroke 2 without selecting the image.
+    teacher.keyboard.down("Shift")
+    draw(teacher, (x + 15, y + 110), (x + 135, y + 148))
+    teacher.keyboard.up("Shift")
+    # Drag selected overlaid handwriting +260px right; pinned image stays fixed.
+    draw(teacher, (x + 75, y + 30), (x + 335, y + 30))
+    saved(teacher)
+    pixel(teacher, (x + 335, y + 30), "#275fe5")
+    pixel(teacher, (x + 335, y + 130), "#275fe5")
+    pixel(teacher, (x + 75, y + 30), "#e89f26")
+    assert (get_image(teacher)["x"], get_image(teacher)["y"], get_image(teacher)["w"], get_image(teacher)["h"]) == (x, y, w, h)
+
+    # Explicit click selects pinned image; resize handle and Delete/Backspace cannot modify or remove it.
+    teacher.mouse.click(*canvas_point(teacher, x + 30, y + 80))
+    expect(teacher.get_by_role("button", name="Открепить", exact=True)).to_be_visible()
+    expect(teacher.locator("#erase")).to_be_disabled()
+    draw(teacher, (x + w + 5, y + h + 5), (x + w + 65, y + h + 45))
+    teacher.keyboard.press("Delete")
+    teacher.keyboard.press("Backspace")
+    saved(teacher)
+    assert (get_image(teacher)["x"], get_image(teacher)["y"], get_image(teacher)["w"], get_image(teacher)["h"]) == (x, y, w, h)
+
+    # Bulk marquee across pinned image + red stroke and Delete removes only the red stroke, keeping the pinned image.
+    draw(teacher, (x - 25, y - 25), (x + w + 25, y + h + 25))
+    expect(teacher.locator("#erase")).to_be_enabled()
+    teacher.locator("#erase").click()
+    saved(teacher)
+    pixel(teacher, (600, 350), "#e89f26")
+    verify(teacher, board, lambda data: len(data["objects"]) == 3 and any(obj["value"]["type"] == "image" and obj["value"].get("pinned") is True for obj in data["objects"]))
+
+    # Cross-client toggle + live refresh of selected button + undo/redo sync.
+    teacher.mouse.click(*canvas_point(teacher, x + 30, y + 80))
+    expect(teacher.get_by_role("button", name="Открепить", exact=True)).to_be_visible()
+    guest.get_by_role("button", name="Выбор", exact=True).click()
+    guest.mouse.click(*canvas_point(guest, x + 30, y + 80))
+    expect(guest.get_by_role("button", name="Открепить", exact=True)).to_be_visible()
+    guest.get_by_role("button", name="Открепить", exact=True).click()
+    saved(guest)
+    expect(guest.get_by_role("button", name="Закрепить", exact=True)).to_be_visible()
+    expect(teacher.get_by_role("button", name="Закрепить", exact=True)).to_be_visible(timeout=7000)
+    expect(teacher.locator("#erase")).to_be_enabled()
+
+    # Guest undo re-pins; teacher's selected button refreshes to "Открепить".
+    guest.get_by_role("button", name="Отмена", exact=True).click()
+    saved(guest)
+    expect(guest.get_by_role("button", name="Открепить", exact=True)).to_be_visible()
+    expect(teacher.get_by_role("button", name="Открепить", exact=True)).to_be_visible(timeout=7000)
+    expect(teacher.locator("#erase")).to_be_disabled()
+
+    # Touch & navigation gestures cannot move a pinned image.
+    teacher.get_by_role("button", name="Перо", exact=True).click()
+    gestures = teacher.get_by_role("button", name="Жесты", exact=True)
+    gestures.click()
+    draw(teacher, (x + 60, y + 60), (x + 120, y + 90))
+    drag_with_touch(cdp, teacher, (x + 120, y + 90), (x + 60, y + 60))
+    assert (get_image(teacher)["x"], get_image(teacher)["y"]) == (x, y)
+    gestures.click()
+
+    # Guest redo unpins again; verify mid-drag remote pin race excludes pinned image without rejecting stroke move.
+    guest.get_by_role("button", name="Повтор", exact=True).click()
+    saved(guest)
+    verify(teacher, board, lambda data: any(obj["value"]["type"] == "image" and not obj["value"].get("pinned") for obj in data["objects"]))
+    teacher.get_by_role("button", name="Выбор", exact=True).click()
+    # Marquee-select both the unpinned image and the upper blue stroke, then drag down without releasing.
+    draw(teacher, (x - 20, y - 20), (x + 385, y + 50))
+    draw(teacher, (x + 335, y + 30), (x + 335, y + 90), release=False)
+    pixel(teacher, (x + 60, y + 10), "#e89f26", present=False)
+    pixel(teacher, (x + 60, y + h + 30), "#e89f26")
+    pixel(teacher, (x + 335, y + 90), "#275fe5")
+    # While teacher is still dragging, guest pins the image; teacher drops the pin from preview and commits only the stroke.
+    expect(guest.get_by_role("button", name="Закрепить", exact=True)).to_be_visible()
+    guest.get_by_role("button", name="Закрепить", exact=True).click()
+    saved(guest)
+    verify(teacher, board, lambda data: any(obj["value"]["type"] == "image" and obj["value"].get("pinned") is True for obj in data["objects"]))
+    pixel(teacher, (x + 60, y + 10), "#e89f26")
+    pixel(teacher, (x + 60, y + h + 30), "#e89f26", present=False)
+    pixel(teacher, (x + 335, y + 90), "#275fe5")
+    teacher.mouse.up()
+    saved(teacher)
+    pixel(teacher, (x + 335, y + 90), "#275fe5")
+    pixel(guest, (x + 335, y + 90), "#275fe5")
+    pixel(guest, (x + 335, y + 30), "#275fe5", present=False)
+    race_img = get_image(teacher)
+    assert (race_img["x"], race_img["y"], race_img["w"], race_img["h"], race_img.get("pinned")) == (x, y, w, h, True), race_img
+
+    # Guest unpins again; teacher can now move, resize, and delete the image.
+    guest.get_by_role("button", name="Открепить", exact=True).click()
+    saved(guest)
+    verify(teacher, board, lambda data: any(obj["value"]["type"] == "image" and not obj["value"].get("pinned") for obj in data["objects"]))
+    draw(teacher, (x + 60, y + 60), (x + 120, y + 90))
+    saved(teacher)
+    moved = get_image(teacher)
+    assert (moved["x"], moved["y"]) == (x + 60, y + 30), moved
+    draw(teacher, (moved["x"] + w + 5, moved["y"] + h + 5), (moved["x"] + w + 55, moved["y"] + h + 35))
+    saved(teacher)
+    resized = get_image(teacher)
+    assert resized["w"] > w and resized["h"] > h, resized
+    teacher.locator("#erase").click()
+    saved(teacher)
+    verify(guest, board, lambda data: not any(obj["value"]["type"] == "image" for obj in data["objects"]))
+
+    assert not errors, errors
+    teacher_context.close()
+    guest_context.close()
+
+
 def main():
     with tempfile.TemporaryDirectory() as temporary, serve(Path(temporary) / "desk.sqlite3", PASSWORD) as url, sync_playwright() as p:
         browser = p.chromium.launch(channel=os.environ.get("DESK_TEST_CHANNEL") or None)
@@ -1230,7 +1637,9 @@ def main():
         check_navigation_gestures(browser, url)
         check_offline_undo_redo_follow_up(browser, url)
         check_stylus_sync_resilience(browser, url)
-        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, stylus sync resilience, link rotation")
+        check_ws_delta_reconnect(browser, url)
+        check_image_pinning(browser, url)
+        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, stylus sync resilience, delta WS reconnect, image pinning, link rotation")
         browser.close()
 
 
