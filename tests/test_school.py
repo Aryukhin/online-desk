@@ -16,12 +16,22 @@ from urllib.request import Request
 from PIL import Image
 
 from desk.__main__ import backup
-from desk.homework_files import ASSIGNMENT_CONTENT_TYPE
+from desk import homework_files as homework_files_module
+from desk import self_study as self_study_module
+from desk.homework_files import ASSIGNMENT_CONTENT_TYPE, MAX_FILE
 from desk.messaging import Messengers, poll_telegram
 from desk.schema import DATABASE_VERSION
+from desk.self_study import SELF_STUDY_FILE_CONTENT_TYPE
 from desk.sms import REMINDER_LEAD, SmsError, send_reminders
 from desk.store import SCHEMA, Store, password_record
 from tests.test_desk import Client, PASSWORD, identity, put, serve, stroke
+
+
+def synthetic_pdf(title="test"):
+    buffer = BytesIO()
+    with Image.new("RGB", (8, 8), "white") as image:
+        image.save(buffer, format="PDF", title=title)
+    return buffer.getvalue()
 
 
 class FakeMessenger:
@@ -167,6 +177,9 @@ class SchoolTests(unittest.TestCase):
         old = self.database.parent / "v6.sqlite3"
         with closing(sqlite3.connect(self.database)) as before, closing(sqlite3.connect(old)) as db:
             before.backup(db)
+            db.execute("DROP TABLE self_study_materials")
+            db.execute("DROP TABLE self_study_topics")
+            db.execute("DROP TABLE self_study_tracks")
             db.execute("DROP TABLE homework_files")
             db.execute("DROP TABLE homework_attempts")
             db.execute("ALTER TABLE homework DROP COLUMN revision")
@@ -176,8 +189,456 @@ class SchoolTests(unittest.TestCase):
         with Store(old).connect() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], DATABASE_VERSION)
             self.assertEqual(db.execute("SELECT count(*) FROM study_plans").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM self_study_tracks").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM self_study_topics").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM self_study_materials").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT student FROM board_students WHERE board=?", (self.board,)).fetchone()[0],
                              self.alice)
+
+    def _upload_self_study_file(self, client, metadata, content, content_type=SELF_STUDY_FILE_CONTENT_TYPE,
+                                extra_headers=None, length_override=None):
+        encoded = json.dumps(metadata).encode()
+        payload = len(encoded).to_bytes(4, "big") + encoded + content
+        headers = {"Content-Type": content_type, **(extra_headers or {})}
+        if length_override is not None:
+            headers["Content-Length"] = str(length_override)
+        request = Request(self.base + "/api/teacher/self-study/files", payload, headers)
+        with client.http.open(request) as response:
+            return response.status, json.load(response)
+
+    def test_self_study_tracks_topics_validation_reorder_and_delete(self):
+        endpoint = "/api/teacher/self-study"
+        save_track = endpoint + "/tracks"
+        self.assertEqual(self.teacher.call(endpoint), {"tracks": [], "materials": []})
+
+        english_id = identity()
+        t1, t2, t3 = identity(), identity(), identity()
+        created = self.teacher.call(save_track, {
+            "id": english_id,
+            "revision": 0,
+            "title": "  Английский  ",
+            "goal": "  Уровень B2  ",
+            "topics": [
+                {
+                    "id": t1, "title": "Времена", "description": "Повторить", "notes": "Конспект 1",
+                    "nextStep": "Сделать 10 задач", "status": "next", "due": "2026-12-25",
+                },
+                {
+                    "id": t2, "title": "Аудирование", "description": "Подкасты", "notes": "",
+                    "nextStep": "", "status": "next", "due": "2026-12-20",
+                },
+            ],
+        })
+        # First next topic is automatically promoted to current.
+        self.assertEqual(created["track"]["title"], "Английский")
+        self.assertEqual(created["track"]["goal"], "Уровень B2")
+        self.assertEqual(created["track"]["revision"], 1)
+        self.assertEqual([t["status"] for t in created["track"]["topics"]], ["current", "next"])
+
+        # Attach a link and a file to t1, plus a general library link.
+        topic_link_id = identity()
+        topic_file_id = identity()
+        lib_link_id = identity()
+        pdf_bytes = synthetic_pdf("self-study")
+        self.teacher.call(endpoint + "/links", {
+            "id": topic_link_id, "topicId": t1, "title": "Статья", "description": "Грамматика",
+            "url": "https://example.org/grammar?part=1",
+        })
+        status, uploaded = self._upload_self_study_file(
+            self.teacher,
+            {"id": topic_file_id, "topicId": t1, "title": "Шпаргалка", "description": "PDF", "filename": "notes.pdf"},
+            pdf_bytes,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(uploaded["material"]["topicId"], t1)
+        self.teacher.call(endpoint + "/links", {
+            "id": lib_link_id, "topicId": None, "title": "Словарь", "description": "",
+            "url": "http://example.org/dict",
+        })
+
+        # Second track with empty topics and cross-track topic ID conflict check.
+        methods_id = identity()
+        methods_created = self.teacher.call(save_track, {
+            "id": methods_id, "revision": 0, "title": "Методика преподавания", "goal": "", "topics": [],
+        })
+        methods_rev = methods_created["track"]["revision"]
+        self.assert_http(409, lambda: self.teacher.call(save_track, {
+            "id": methods_id, "revision": methods_rev, "title": "Методика преподавания", "goal": "",
+            "topics": [{"id": t1, "title": "Чужая тема", "status": "current"}],
+        }))
+        self.assert_http(409, lambda: self.teacher.call(f"{save_track}/{methods_id}/topics", {
+            "revision": methods_rev, "id": t1, "title": "Чужая тема", "status": "current", "position": 0,
+        }))
+
+        # Validation failures: missing/bad revision, multiple current, invalid due date, empty title, duplicate IDs, bad status.
+        eng_rev = created["track"]["revision"]
+        bad_payloads = [
+            {"id": "not-uuid", "revision": 0, "title": "A", "topics": []},
+            {"id": english_id, "title": "A", "topics": []},
+            {"id": english_id, "revision": -1, "title": "A", "topics": []},
+            {"id": english_id, "revision": eng_rev, "title": "   ", "topics": []},
+            {"id": english_id, "revision": eng_rev, "title": "A", "goal": "x" * 501, "topics": []},
+            {"id": english_id, "revision": eng_rev, "title": "A", "topics": [
+                {"id": t1, "title": "1", "status": "current"},
+                {"id": t2, "title": "2", "status": "current"},
+            ]},
+            {"id": english_id, "revision": eng_rev, "title": "A", "topics": [{"id": t1, "title": "1", "status": "next", "due": ""}]},
+            {"id": english_id, "revision": eng_rev, "title": "A", "topics": [{"id": t1, "title": "1", "status": "next", "due": "2026-02-30"}]},
+            {"id": english_id, "revision": eng_rev, "title": "A", "topics": [{"id": t1, "title": "1", "status": "unknown"}]},
+            {"id": english_id, "revision": eng_rev, "title": "A", "topics": [
+                {"id": t1, "title": "1", "status": "next"},
+                {"id": t1, "title": "2", "status": "next"},
+            ]},
+            {"id": english_id, "revision": eng_rev, "title": "A", "topics": [{"id": t1, "title": "1", "status": "next", "extra": 1}]},
+        ]
+        for bad in bad_payloads:
+            self.assert_http(400, lambda: self.teacher.call(save_track, bad))
+
+        # Reorder t2 before t1 and add t3 — attachments on t1 MUST remain attached!
+        reordered = self.teacher.call(save_track, {
+            "id": english_id,
+            "revision": eng_rev,
+            "title": "Английский",
+            "goal": "Уровень B2",
+            "topics": [
+                {"id": t2, "title": "Аудирование", "description": "Подкасты", "notes": "Запись 2",
+                 "nextStep": "Слушать 15 мин", "status": "done", "due": "2026-12-20"},
+                {"id": t1, "title": "Времена", "description": "Повторить", "notes": "Конспект 1",
+                 "nextStep": "Сделать 10 задач", "status": "current", "due": "2026-12-25"},
+                {"id": t3, "title": "Эссе", "description": "", "notes": "",
+                 "nextStep": "", "status": "next", "due": None},
+            ],
+        })
+        eng_rev = reordered["track"]["revision"]
+        self.assertEqual([t["id"] for t in reordered["track"]["topics"]], [t2, t1, t3])
+        by_id = {m["id"]: m for m in reordered["materials"]}
+        self.assertEqual(by_id[topic_link_id]["topicId"], t1)
+        self.assertEqual(by_id[topic_file_id]["topicId"], t1)
+
+        # Marking all topics done keeps completed track complete (none promoted to current).
+        completed = self.teacher.call(save_track, {
+            "id": english_id,
+            "revision": eng_rev,
+            "title": "Английский",
+            "goal": "Уровень B2",
+            "topics": [dict(t, status="done") for t in reordered["track"]["topics"]],
+        })
+        eng_rev = completed["track"]["revision"]
+        self.assertEqual([t["status"] for t in completed["track"]["topics"]], ["done", "done", "done"])
+
+        # Deleting topic t1 returns its attached materials to the general library (topicId=None).
+        after_topic_delete = self.teacher.call(f"{save_track}/{english_id}/topics/{t1}/delete", {
+            "revision": eng_rev,
+        })
+        by_id = {m["id"]: m for m in after_topic_delete["materials"]}
+        self.assertIsNone(by_id[topic_link_id]["topicId"])
+        self.assertIsNone(by_id[topic_file_id]["topicId"])
+
+        # Attach link to t2, then delete the whole track -> link returns to general library.
+        self.teacher.call(endpoint + "/links", {
+            "id": topic_link_id, "topicId": t2, "title": "Статья", "description": "Обновлено",
+            "url": "https://example.org/updated",
+        })
+        after_track_delete = self.teacher.call(f"{save_track}/{english_id}/delete", {})
+        self.assertEqual([t["id"] for t in after_track_delete["tracks"]], [methods_id])
+        by_id = {m["id"]: m for m in after_track_delete["materials"]}
+        self.assertIsNone(by_id[topic_link_id]["topicId"])
+
+    def test_self_study_concurrent_revision_conflicts_and_large_cyrillic_notes(self):
+        endpoint = "/api/teacher/self-study"
+        save_track = endpoint + "/tracks"
+        track_id = identity()
+        created = self.teacher.call(save_track, {
+            "id": track_id, "revision": 0, "title": "Английский", "goal": "B2", "topics": [],
+        })
+        stale_rev = created["track"]["revision"]
+
+        # Tab A adds a topic and attaches a link to it (revision advances 1 -> 2).
+        topic_a = identity()
+        link_a = identity()
+        added = self.teacher.call(f"{save_track}/{track_id}/topics", {
+            "revision": stale_rev, "id": topic_a, "title": "Тема из вкладки А",
+            "description": "", "notes": "Важный конспект", "nextStep": "", "status": "next",
+            "due": "2026-12-28", "position": 0,
+        })
+        cur_rev = added["track"]["revision"]
+        self.assertEqual(cur_rev, stale_rev + 1)
+        self.assertEqual(added["topic"]["status"], "current")
+        self.teacher.call(endpoint + "/links", {
+            "id": link_a, "topicId": topic_a, "title": "Ссылка А", "description": "",
+            "url": "https://example.org/tab-a",
+        })
+
+        # Stale Tab B attempts to rename track (with or without topics) or edit/delete topic -> 409 Conflict!
+        self.assert_http(409, lambda: self.teacher.call(save_track, {
+            "id": track_id, "revision": stale_rev, "title": "Переименовано в B", "goal": "B2",
+        }))
+        self.assert_http(409, lambda: self.teacher.call(save_track, {
+            "id": track_id, "revision": stale_rev, "title": "Переименовано в B", "goal": "B2", "topics": [],
+        }))
+        self.assert_http(409, lambda: self.teacher.call(f"{save_track}/{track_id}/topics", {
+            "revision": stale_rev, "id": identity(), "title": "Тема из B", "status": "next", "position": 0,
+        }))
+        self.assert_http(409, lambda: self.teacher.call(f"{save_track}/{track_id}/topics/{topic_a}/delete", {
+            "revision": stale_rev,
+        }))
+
+        # Verify Tab A's topic and attachment survived untouched.
+        state = self.teacher.call(endpoint)
+        self.assertEqual([t["id"] for t in state["tracks"][0]["topics"]], [topic_a])
+        self.assertEqual(state["materials"][0]["topicId"], topic_a)
+
+        # Metadata-only rename with current revision updates title/goal without touching topics or attachments.
+        renamed = self.teacher.call(save_track, {
+            "id": track_id, "revision": cur_rev, "title": "Английский C1", "goal": "Свободное чтение",
+        })
+        cur_rev = renamed["track"]["revision"]
+        self.assertEqual(renamed["track"]["title"], "Английский C1")
+        self.assertEqual([t["id"] for t in renamed["track"]["topics"]], [topic_a])
+        self.assertEqual(renamed["materials"][0]["topicId"], topic_a)
+
+        # Individual topic saves support 70+ topics with max 12,000 Cyrillic chars each (>1.6 MB total) without 413.
+        big_notes = "я" * 12000
+        for idx in range(1, 70):
+            saved = self.teacher.call(f"{save_track}/{track_id}/topics", {
+                "revision": cur_rev, "id": identity(), "title": f"Тема {idx}",
+                "description": "", "notes": big_notes, "nextStep": "", "status": "next",
+                "due": None, "position": idx,
+            })
+            cur_rev = saved["track"]["revision"]
+        full = self.teacher.call(endpoint)
+        self.assertEqual(len(full["tracks"][0]["topics"]), 70)
+        self.assertEqual(full["tracks"][0]["topics"][-1]["notes"], big_notes)
+
+        # Updating a deleted track with revision > 0 returns 409 rather than resurrecting it.
+        self.teacher.call(f"{save_track}/{track_id}/delete", {})
+        self.assert_http(409, lambda: self.teacher.call(save_track, {
+            "id": track_id, "revision": cur_rev, "title": "Воскрешение", "goal": "",
+        }))
+
+    def test_self_study_materials_validation_downloads_and_no_residue(self):
+        endpoint = "/api/teacher/self-study"
+        pdf_bytes = synthetic_pdf("teacher-private-study")
+        png_buffer = BytesIO()
+        with Image.new("RGB", (24, 24), "navy") as image:
+            image.save(png_buffer, "PNG")
+        png_bytes = png_buffer.getvalue()
+
+        # Reject unsafe/invalid URLs including malformed hosts such as https://%zz.
+        for bad_url in (
+            "javascript:alert(1)", "data:text/html,<script>", "file:///etc/passwd",
+            "ftp://example.com/a", "//example.com/a", "http:///missing-host",
+            "https://", "http://example.com:99999", "https://example.com:0",
+            "https://example.com:", "https://example.com/a b", "",
+            "https://%zz", "https://%20", "https://example%2ecom", "https://a..b",
+            "https://.example.com", "https://-bad.com", "https://bad_host.com",
+            "https://999.999.999.999", "https://[not-ipv6]", "https://[::1%eth0]",
+            "https://\\example.com", "https://foo.123", "http:example.com",
+        ):
+            self.assert_http(400, lambda: self.teacher.call(endpoint + "/links", {
+                "id": identity(), "title": "Плохая ссылка", "description": "", "url": bad_url,
+            }))
+        # Accept valid browser-compatible IDN, IPv4, and IPv6 http(s) URLs.
+        valid_ids = []
+        for good_url in (
+            "https://пример.рф/статья",
+            "http://127.0.0.1:8080/notes",
+            "http://[::1]:8080/notes",
+        ):
+            mid = identity()
+            valid_ids.append(mid)
+            saved_link = self.teacher.call(endpoint + "/links", {
+                "id": mid, "title": "Валидная ссылка", "description": "", "url": good_url,
+            })
+            self.assertEqual(saved_link["material"]["url"], good_url)
+        for mid in valid_ids:
+            self.teacher.call(f"{endpoint}/materials/{mid}/delete", {})
+        # Reject unknown topicId.
+        self.assert_http(404, lambda: self.teacher.call(endpoint + "/links", {
+            "id": identity(), "topicId": identity(), "title": "Ссылка", "description": "", "url": "https://example.com",
+        }))
+
+        # Reject corrupt (including header+EOF-only bogus PDF), wrong content-type, empty, oversized, and unknown-topic file uploads without residue.
+        self.assert_http(415, lambda: self._upload_self_study_file(
+            self.teacher, {"id": identity(), "title": "Битый", "filename": "bad.pdf"}, b"not a pdf",
+        ))
+        self.assert_http(415, lambda: self._upload_self_study_file(
+            self.teacher, {"id": identity(), "title": "Поддельный PDF", "filename": "fake.pdf"},
+            b"%PDF-1.5\ninvalid\n%%EOF\n",
+        ))
+        self.assert_http(415, lambda: self._upload_self_study_file(
+            self.teacher, {"id": identity(), "title": "Тип", "filename": "ok.pdf"}, pdf_bytes,
+            content_type="application/octet-stream",
+        ))
+        self.assert_http(400, lambda: self._upload_self_study_file(
+            self.teacher, {"id": identity(), "title": "Пустой", "filename": "empty.pdf"}, b"",
+        ))
+        self.assert_http(413, lambda: self._upload_self_study_file(
+            self.teacher, {"id": identity(), "title": "Большой", "filename": "big.pdf"}, pdf_bytes,
+            length_override=MAX_FILE + 64 * 1024,
+        ))
+        self.assert_http(404, lambda: self._upload_self_study_file(
+            self.teacher, {"id": identity(), "topicId": identity(), "title": "Нет темы", "filename": "ok.pdf"},
+            pdf_bytes,
+        ))
+        # Truncated stream (CONTENT_LENGTH larger than delivered bytes) fails cleanly with 400 and no DB residue.
+        from desk.web import App
+        wsgi_app = App(Store(self.database))
+        teacher_cookie = "; ".join(f"{c.name}={c.value}" for c in self.teacher.cookies)
+        trunc_meta = json.dumps({"id": identity(), "title": "Обрезан", "filename": "cut.pdf"}).encode()
+        trunc_body = len(trunc_meta).to_bytes(4, "big") + trunc_meta + b"%PDF-1.5"
+        captured = []
+        wsgi_app({
+            "REQUEST_METHOD": "POST", "PATH_INFO": "/api/teacher/self-study/files", "QUERY_STRING": "",
+            "CONTENT_TYPE": SELF_STUDY_FILE_CONTENT_TYPE, "CONTENT_LENGTH": str(len(trunc_body) + 100),
+            "HTTP_COOKIE": teacher_cookie, "wsgi.url_scheme": "http", "wsgi.input": BytesIO(trunc_body),
+        }, lambda status, headers: captured.append(status))
+        self.assertTrue(captured[0].startswith("400 "), captured)
+        self.assertEqual(self.teacher.call(endpoint)["materials"], [])
+
+        # Upload valid PDF and PNG files, verify idempotent retry and conflict detection.
+        file_id = identity()
+        meta = {"id": file_id, "topicId": None, "title": "Конспект PDF", "description": "Личный файл",
+                "filename": "Личный план.pdf"}
+        status, first = self._upload_self_study_file(self.teacher, meta, pdf_bytes)
+        self.assertEqual(status, 201)
+        status, retry = self._upload_self_study_file(self.teacher, meta, pdf_bytes)
+        self.assertEqual(status, 200)
+        self.assertEqual(first["material"]["id"], retry["material"]["id"])
+        self.assert_http(409, lambda: self._upload_self_study_file(
+            self.teacher, dict(meta, filename="Другой.png"), png_bytes,
+        ))
+
+        # Listing omits binary blobs.
+        listing = self.teacher.call(endpoint)
+        self.assertEqual(len(listing["materials"]), 1)
+        self.assertNotIn("data", listing["materials"][0])
+        self.assertNotIn("checksum", listing["materials"][0])
+
+        # Download matches bytes and uses Cache-Control: no-store and attachment disposition.
+        download_url = f"{endpoint}/files/{file_id}"
+        with self.teacher.http.open(self.base + download_url) as reply:
+            self.assertEqual(reply.read(), pdf_bytes)
+            self.assertEqual(reply.headers["Content-Type"], "application/pdf")
+            self.assertEqual(reply.headers["Cache-Control"], "no-store")
+            self.assertIn("attachment;", reply.headers["Content-Disposition"])
+
+        # Delete material and verify download immediately ceases (404).
+        self.teacher.call(f"{endpoint}/materials/{file_id}/delete", {})
+        self.assertEqual(self.teacher.call(endpoint)["materials"], [])
+        self.assert_http(404, lambda: self.teacher.http.open(self.base + download_url))
+
+    def test_self_study_and_homework_storage_quotas_are_independent(self):
+        pdf_a = synthetic_pdf("quota-a")
+        pdf_b = synthetic_pdf("quota-b")
+        quota = len(pdf_a) + 100
+        task = self.task(int(time.time()) + 3600)
+        attempt = identity()
+        student_endpoint = f"/api/student/homework/{task}/files"
+
+        def student_upload(name, data):
+            headers = {"X-Desk-File-Name": quote(name), "X-Desk-Attempt": attempt}
+            request = Request(self.base + student_endpoint + "/" + identity() + "?upload", data, headers)
+            with self.student.http.open(request) as reply:
+                return reply.status
+
+        with patch.object(self_study_module, "MAX_TOTAL", quota), patch.object(homework_files_module, "MAX_TOTAL", quota):
+            status, _ = self._upload_self_study_file(
+                self.teacher, {"id": identity(), "title": "Файл 1", "filename": "one.pdf"}, pdf_a,
+            )
+            self.assertEqual(status, 201)
+            # Second self-study file exceeds self-study quota -> 507.
+            self.assert_http(507, lambda: self._upload_self_study_file(
+                self.teacher, {"id": identity(), "title": "Файл 2", "filename": "two.pdf"}, pdf_b,
+            ))
+            # Homework quota is independent and still empty -> student upload succeeds (201).
+            self.assertEqual(student_upload("Решение 1.pdf", pdf_a), 201)
+            # Second homework file exceeds homework quota -> 507.
+            self.assert_http(507, lambda: student_upload("Решение 2.pdf", pdf_b))
+
+    def test_self_study_access_control_isolation_and_persistence_across_relogin(self):
+        endpoint = "/api/teacher/self-study"
+        track_id, topic_id, link_id, file_id = identity(), identity(), identity(), identity()
+        pdf_bytes = synthetic_pdf("secret-teacher-only")
+
+        self.teacher.call(endpoint + "/tracks", {
+            "id": track_id, "revision": 0, "title": "Английский", "goal": "Свободное чтение",
+            "topics": [{
+                "id": topic_id, "title": "Conditionals", "description": "Типы условных",
+                "notes": "Секретный конспект преподавателя", "nextStep": "Разобрать 5 примеров",
+                "status": "current", "due": "2026-12-30",
+            }],
+        })
+        self.teacher.call(endpoint + "/links", {
+            "id": link_id, "topicId": topic_id, "title": "Cambridge Guide",
+            "description": "Полезные примеры", "url": "https://example.org/conditionals",
+        })
+        self._upload_self_study_file(
+            self.teacher,
+            {"id": file_id, "topicId": topic_id, "title": "Упражнения", "description": "Лист 1",
+             "filename": "conditionals.pdf"},
+            pdf_bytes,
+        )
+
+        # Student, guest, anonymous, and student-role-header clients must all get 401/403 on EVERY endpoint.
+        invite = self.teacher.call(self.path + "/sync")["invite"]
+        guest = Client(self.base, invite)
+        anonymous = Client(self.base)
+        for client in (self.student, guest, anonymous):
+            self.assert_http(401, lambda: client.call(endpoint))
+            self.assert_http(401, lambda: client.call(endpoint + "/tracks", {
+                "id": identity(), "revision": 0, "title": "Hack", "topics": [],
+            }))
+            self.assert_http(401, lambda: client.call(f"{endpoint}/tracks/{track_id}/topics", {
+                "revision": 1, "id": identity(), "title": "Hack", "status": "next", "position": 0,
+            }))
+            self.assert_http(401, lambda: client.call(f"{endpoint}/tracks/{track_id}/topics/{topic_id}/delete", {
+                "revision": 1,
+            }))
+            self.assert_http(401, lambda: client.call(f"{endpoint}/tracks/{track_id}/delete", {}))
+            self.assert_http(401, lambda: client.call(endpoint + "/links", {
+                "id": identity(), "title": "Hack", "url": "https://example.com",
+            }))
+            self.assert_http(401, lambda: self._upload_self_study_file(
+                client, {"id": identity(), "title": "Hack", "filename": "x.pdf"}, pdf_bytes,
+            ))
+            self.assert_http(401, lambda: client.http.open(self.base + f"{endpoint}/files/{file_id}"))
+            self.assert_http(401, lambda: client.call(f"{endpoint}/materials/{file_id}/delete", {}))
+
+        # Even with a valid teacher cookie, student-role or Bearer header must be rejected with 403.
+        for bad_headers in ({"X-Desk-Role": "student"}, {"Authorization": "Bearer " + invite}):
+            self.assert_http(403, lambda: self.teacher.http.open(
+                Request(self.base + endpoint, headers=bad_headers),
+            ))
+            self.assert_http(403, lambda: self.teacher.http.open(
+                Request(self.base + f"{endpoint}/files/{file_id}", headers=bad_headers),
+            ))
+
+        # Student responses must never contain self-study data.
+        for student_path in (
+            "/api/student",
+            "/api/student/cabinet?section=today",
+            "/api/student/cabinet?section=plan",
+            "/api/student/cabinet?section=profile",
+        ):
+            text = json.dumps(self.student.call(student_path), ensure_ascii=False)
+            for secret in ("Секретный конспект", "Conditionals", "Cambridge Guide", "conditionals.pdf"):
+                self.assertNotIn(secret, text)
+
+        # Persistence across teacher logout and fresh login.
+        self.teacher.call("/api/logout", {})
+        self.assert_http(401, lambda: self.teacher.call(endpoint))
+        self.assert_http(401, lambda: self.teacher.http.open(self.base + f"{endpoint}/files/{file_id}"))
+
+        relogged = Client(self.base)
+        relogged.call("/api/login", {"password": PASSWORD})
+        restored = relogged.call(endpoint)
+        self.assertEqual(len(restored["tracks"]), 1)
+        self.assertEqual(restored["tracks"][0]["topics"][0]["notes"], "Секретный конспект преподавателя")
+        self.assertEqual(restored["tracks"][0]["topics"][0]["nextStep"], "Разобрать 5 примеров")
+        self.assertEqual(len(restored["materials"]), 2)
+        with relogged.http.open(self.base + f"{endpoint}/files/{file_id}") as reply:
+            self.assertEqual(reply.read(), pdf_bytes)
 
     def test_homework_board_picker_is_private_and_lists_only_assigned_boards(self):
         bob, _ = self.register("bob")
@@ -197,7 +658,7 @@ class SchoolTests(unittest.TestCase):
         task, attachment = identity(), identity()
         due = int(time.time()) + 3600
         values = {"id": task, "student": self.alice, "text": " ", "due": due, "create": True}
-        pdf = b"%PDF-1.5\n%%EOF\n"
+        pdf = synthetic_pdf("homework-only")
         endpoint = "/api/students/homework/" + task
 
         def board_upload(content, **fields):
@@ -277,10 +738,10 @@ class SchoolTests(unittest.TestCase):
         })
         next_attempt = identity()
         for number in range(1, 6):
-            upload_file(next_attempt, f"Документ {number}.pdf", b"%PDF-1.5\n%%EOF\n")
+            upload_file(next_attempt, f"Документ {number}.pdf", synthetic_pdf(f"doc-{number}"))
         for number in range(1, 8):
             upload_photo(next_attempt, f"Лист {number}.png", "PNG")
-        self.assert_http(409, lambda: upload_file(next_attempt, "Шестой документ.pdf", b"%PDF-1.5\n%%EOF\n"))
+        self.assert_http(409, lambda: upload_file(next_attempt, "Шестой документ.pdf", synthetic_pdf("doc-6")))
         self.student.call(student + "?submit", {"attempt": next_attempt})
         self.assertIn(b"/Count 1", download(self.teacher, teacher + export))
         self.assertIn(b"/Count 7", download(self.teacher, teacher + "/" + next_attempt + "?photos-pdf"))
@@ -291,7 +752,7 @@ class SchoolTests(unittest.TestCase):
         task = self.task(int(time.time()) + 3600)
         teacher = "/api/students/homework/" + task + "/files"
         student = "/api/student/homework/" + task + "/files"
-        pdf = b"%PDF-1.5\n%%EOF\n"
+        pdf = synthetic_pdf("homework-only")
         other, outsider = self.register("boris")
         file_id, answer_id, attempt = identity(), identity(), identity()
 
@@ -304,6 +765,7 @@ class SchoolTests(unittest.TestCase):
                 return json.load(response)
 
         self.assert_http(415, lambda: upload(self.teacher, teacher + "/" + file_id, "worksheet.pdf", b"not PDF"))
+        self.assert_http(415, lambda: upload(self.teacher, teacher + "/" + file_id, "fake.pdf", b"%PDF-1.5\ninvalid\n%%EOF\n"))
         self.assertEqual(upload(self.teacher, teacher + "/" + file_id, "Задачи.pdf", pdf)["size"], len(pdf))
         self.assertEqual(upload(self.teacher, teacher + "/" + file_id, "Задачи.pdf", pdf)["id"], file_id)
         self.assertEqual(len(self.student.call(student)["files"]), 1)
@@ -618,7 +1080,7 @@ class SchoolTests(unittest.TestCase):
         teacher_files = f"/api/students/homework/{task}/files"
         student_files = f"/api/student/homework/{task}/files"
         other, outsider = self.register("boris")
-        pdf = b"%PDF-1.5\n%%EOF\n"
+        pdf = synthetic_pdf("homework-status")
 
         def photo_bytes(color):
             buf = BytesIO()

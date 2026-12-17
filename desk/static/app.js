@@ -1,5 +1,6 @@
 import { BoardCanvas, uid } from "./canvas.js";
 import { setupSchool } from "./school.js";
+import { clearSelfStudy } from "./self-study.js";
 import { BoardSocket } from "./socket.js";
 import * as storage from "./storage.js";
 
@@ -56,6 +57,7 @@ async function api(url, payload, headers = {}) {
 }
 
 function entrance(title, note, login = false, retry = false) {
+  clearSelfStudy();
   show("dashboard", false);
   show("student-portal", false);
   show("workspace", false);
@@ -146,6 +148,7 @@ el("logout").onclick = async () => {
   try {
     await api("/api/logout", {});
     localStorage.removeItem("desk-teacher-session");
+    clearSelfStudy();
     await start();
   } catch (error) {
     feedback("teacher-error", error.status ? error.message : "Нет связи с сервером.");
@@ -1390,7 +1393,7 @@ async function start() {
     case "/teacher": {
       const section = new URLSearchParams(location.search).get("section");
       return section === "boards" ? dashboard()
-        : school.teacherPortal(["homework", "profile", "lessons"].includes(section) ? section : "today");
+        : school.teacherPortal(["homework", "profile", "lessons", "self-study"].includes(section) ? section : "today");
     }
     case "/students": return school.roster();
     case "/":

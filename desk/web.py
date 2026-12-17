@@ -16,6 +16,7 @@ from .learning import MATERIALS, update_course
 from .messaging import Messengers
 from .protocol import TOKEN, ApiError, is_uuid, require, text_field
 from .school import School
+from .self_study import SelfStudy
 from .sms import SmsRu
 from .store import SESSION_AGE, Store, digest, encode
 
@@ -118,6 +119,7 @@ class App:
         self.store = store
         self.secure = secure
         self.school = School(self, send_sms, messengers or Messengers())
+        self.self_study = SelfStudy(self)
         self.signal = threading.Condition()
         self.previews = {}
         self.cursors = {}
@@ -228,6 +230,8 @@ class App:
                 origin and origin != f"{scheme}://{request.get('HTTP_HOST', '')}"
             ):
                 raise ApiError(403, "Запрос с другого сайта отклонён.")
+        if path == "/api/teacher/self-study" or path.startswith("/api/teacher/self-study/"):
+            return self.self_study.route(request, method, path)
         if path == "/api/teacher/course" and method == "POST":
             with self.store.connect() as db:
                 self.teacher(db, request)
@@ -672,6 +676,7 @@ class App:
             "/learning.js": ("learning.js", "text/javascript"),
             "/plan.js": ("plan.js", "text/javascript"),
             "/school.js": ("school.js", "text/javascript"),
+            "/self-study.js": ("self-study.js", "text/javascript"),
             "/socket.js": ("socket.js", "text/javascript"),
             "/sw.js": ("sw.js", "text/javascript"),
         }

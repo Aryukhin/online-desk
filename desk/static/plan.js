@@ -23,7 +23,7 @@ function drawing(viewBox, path, className) {
   return svg;
 }
 
-function step(topic, index, last, animate, open, advice, summary) {
+function step(topic, index, last, animate, open, statusLabels, badge, summary) {
   const row = element("li", "plan-step " + topic.status);
   if (!last) {
     row.append(drawing("0 0 100 100", "M0 0 C0 48 100 52 100 100", "plan-trail"));
@@ -40,13 +40,13 @@ function step(topic, index, last, animate, open, advice, summary) {
     if (animate) disk.classList.add("newly-done");
   }
   const copy = element("span", "plan-copy");
-  const label = statusText[topic.status] + (advice ? " · " + advice : "");
+  const label = (statusLabels[topic.status] || statusText[topic.status]) + (badge ? " · " + badge : "");
   copy.append(element("span", "plan-label", label),
     element("strong", "plan-title", topic.title));
   const brief = summary || topic.description;
   if (brief) copy.append(element("span", "plan-summary", brief));
   button.append(disk, copy);
-  button.onclick = () => open(index);
+  button.onclick = () => open(index, topic);
   row.append(button);
   return row;
 }
@@ -156,13 +156,24 @@ function renderLesson(container, lesson, note) {
   container.append(body);
 }
 
-export function renderPlan(panel, plan, save, finishedId) {
-  const { topics, hints, lessons } = plan;
+export function renderRoute(panel, {
+  topics,
+  heading = "План обучения",
+  statusLabels = statusText,
+  emptyText = "",
+  addLabel = "Добавить тему",
+  jumpLabel = "К текущей теме",
+  canAdd = false,
+  finishedId = null,
+  onOpen,
+  onAdd,
+  topicMeta,
+  headerActions = [],
+}) {
   const done = topics.filter(item => item.status === "done").length;
-  const open = index => topicDialog(panel, plan, save, index);
   const header = element("header", "plan-header");
   const intro = element("div", "plan-intro");
-  intro.append(element("h2", "", "План обучения"));
+  intro.append(element("h2", "", heading));
   if (topics.length) {
     const progress = element("p", "plan-count", done === topics.length
       ? "Все темы пройдены" : "Пройдено " + done + " из " + topics.length);
@@ -170,20 +181,21 @@ export function renderPlan(panel, plan, save, finishedId) {
     intro.append(progress);
   }
   header.append(intro);
+  for (const control of headerActions) header.append(control);
   if (topics.length > 5 && topics.some(topic => topic.status === "current")) {
-    const jump = element("button", "quiet plan-jump", "К текущей теме");
+    const jump = element("button", "quiet plan-jump", jumpLabel);
     jump.type = "button";
     jump.onclick = () => {
       const current = panel.querySelector('[aria-current="step"]');
-      current.focus({ preventScroll: true });
-      current.scrollIntoView({ block: "center" });
+      current?.focus({ preventScroll: true });
+      current?.scrollIntoView({ block: "center" });
     };
     header.append(jump);
   }
-  const add = element("button", "primary plan-add", "Добавить тему");
+  const add = element("button", "primary plan-add", addLabel);
   add.type = "button";
-  add.onclick = () => open(topics.length);
-  if (save && topics.length && topics.length < 100) header.append(add);
+  add.onclick = () => onAdd?.();
+  if (canAdd && topics.length && topics.length < 100) header.append(add);
   panel.replaceChildren(header);
   if (!topics.length) {
     const empty = element("div", "plan-empty");
@@ -196,10 +208,8 @@ export function renderPlan(panel, plan, save, finishedId) {
       sketch.append(disk);
     }
     empty.append(sketch);
-    empty.append(element("p", "", hints ? "Добавь первую тему своего плана." : save
-      ? "Начните с первой темы. Ученик увидит её в своём кабинете."
-      : "Здесь появятся темы, которые добавит преподаватель."));
-    if (save) empty.append(add);
+    empty.append(element("p", "", emptyText));
+    if (canAdd) empty.append(add);
     panel.append(empty);
     return;
   }
@@ -208,9 +218,30 @@ export function renderPlan(panel, plan, save, finishedId) {
   meter.value = done;
   meter.setAttribute("aria-label", "Пройдено тем");
   const list = element("ol", "plan-path");
-  topics.forEach((topic, i) => list.append(step(topic, i, i === topics.length - 1,
-    topic.id === finishedId, open, hints?.get(topic.id), lessons?.[topic.id]?.summary)));
+  topics.forEach((topic, i) => {
+    const meta = topicMeta ? topicMeta(topic, i) : {};
+    list.append(step(topic, i, i === topics.length - 1, topic.id === finishedId,
+      onOpen, statusLabels, meta?.badge, meta?.summary));
+  });
   panel.append(meter, list);
+}
+
+export function renderPlan(panel, plan, save, finishedId) {
+  const { topics, hints, lessons } = plan;
+  const open = index => topicDialog(panel, plan, save, index);
+  renderRoute(panel, {
+    topics,
+    heading: "План обучения",
+    statusLabels: statusText,
+    emptyText: hints ? "Добавь первую тему своего плана." : save
+      ? "Начните с первой темы. Ученик увидит её в своём кабинете."
+      : "Здесь появятся темы, которые добавит преподаватель.",
+    canAdd: Boolean(save),
+    finishedId,
+    onOpen: open,
+    onAdd: () => open(topics.length),
+    topicMeta: topic => ({ badge: hints?.get(topic.id), summary: lessons?.[topic.id]?.summary }),
+  });
 }
 
 function topicDialog(panel, plan, save, index) {

@@ -1,6 +1,7 @@
 """Private homework attachments and submission attempts."""
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -56,13 +57,33 @@ def append_review(existing, comment):
     return f"{existing}\n\n{comment}" if existing else comment
 
 
+def _valid_pdf(stream, head, size):
+    if not re.match(rb"%PDF-[12]\.[0-9][\r\n]", head):
+        return False
+    tail_start = max(0, size - 1024)
+    stream.seek(tail_start)
+    tail = stream.read(1024)
+    match = re.search(rb"startxref[\r\n\s]+(\d+)[\r\n\s]+%%EOF[\r\n\s]*$", tail)
+    if not match:
+        return False
+    xref_offset = int(match.group(1))
+    if not (8 <= xref_offset < size):
+        return False
+    stream.seek(xref_offset)
+    xref_head = stream.read(min(4096, size - xref_offset))
+    if re.match(rb"\s*xref[\r\n\s]", xref_head):
+        trailer_offset = max(xref_offset, size - 4096)
+        stream.seek(trailer_offset)
+        trailer_chunk = stream.read(size - trailer_offset)
+        return b"trailer" in trailer_chunk and b"/Root" in trailer_chunk
+    return bool(re.match(rb"\s*\d+\s+\d+\s+obj\b", xref_head) and b"/XRef" in xref_head and b"/Root" in xref_head)
+
+
 def file_type(name, stream, size):
     suffix = PurePath(name).suffix.lower()
     head = stream.read(32)
-    if suffix == ".pdf" and head.startswith(b"%PDF-"):
-        stream.seek(max(0, size - 1024))
-        if stream.read().rstrip().endswith(b"%%EOF"):
-            return MIMES[suffix]
+    if suffix == ".pdf" and _valid_pdf(stream, head, size):
+        return MIMES[suffix]
     if suffix == ".png" and head.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
         stream.seek(-12, 2)
         if stream.read() == b"\x00\x00\x00\x00IEND\xaeB\x60\x82":
@@ -142,6 +163,72 @@ class FileDownload:
 
     def close(self):
         self.stack.close()
+
+
+def content_length(request):
+    length = request.get("CONTENT_LENGTH", "")
+    require(length.isascii() and length.isdecimal() and len(length) < 9, "Укажите размер файла.")
+    return int(length)
+
+
+def read_prefixed_upload(request, content_type, missing_type_message, missing_data_message, invalid_data_message):
+    if request.get("CONTENT_TYPE", "").split(";")[0].strip() != content_type:
+        raise ApiError(415, missing_type_message)
+    length = content_length(request)
+    if length > MAX_FILE + MAX_METADATA + 4:
+        raise ApiError(413, "Файл превышает 10 МиБ.")
+    stream = request["wsgi.input"]
+    require(length > 4, missing_data_message)
+    # A big-endian metadata length and a JSON record precede the streamed file.
+    prefix = stream.read(4)
+    require(len(prefix) == 4)
+    metadata_length = int.from_bytes(prefix, "big")
+    require(0 < metadata_length <= MAX_METADATA and metadata_length < length - 4)
+    metadata = stream.read(metadata_length)
+    require(len(metadata) == metadata_length)
+    try:
+        data = json.loads(metadata)
+    except (ValueError, RecursionError):
+        raise ApiError(400, invalid_data_message) from None
+    require(isinstance(data, dict), invalid_data_message)
+    return data, stream, length - 4 - metadata_length
+
+
+@contextmanager
+def receive_file(directory, stream, name, size):
+    if isinstance(name, str):
+        name = name.strip()
+    require(text_field(name, 200) and not any(ord(ch) < 32 or ch in "/\\" for ch in name)
+            and PurePath(name).suffix.lower() in MIMES, "Выберите PDF, PNG, JPEG или DOCX.")
+    require(size > 0, "Файл пуст или обрезан.")
+    if size > MAX_FILE:
+        raise ApiError(413, "Файл превышает 10 МиБ.")
+    if shutil.disk_usage(directory).free < DISK_RESERVE + 4 * size:
+        raise ApiError(507, "На сервере недостаточно места для загрузки.")
+    try:
+        with tempfile.TemporaryFile(dir=directory) as content:
+            digest = hashlib.sha256()
+            remaining = size
+            while remaining:
+                chunk = stream.read(min(remaining, CHUNK))
+                require(chunk, "Не удалось получить файл целиком.")
+                remaining -= len(chunk)
+                digest.update(chunk)
+                content.write(chunk)
+            content.seek(0)
+            mime = file_type(name, content, size)
+            content.seek(0)
+            yield UploadedFile(name, mime, size, digest.hexdigest(), content)
+    except (OSError, sqlite3.OperationalError) as error:
+        if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL or getattr(error, "errno", None) == ENOSPC:
+            raise ApiError(507, "На сервере недостаточно места для загрузки.") from error
+        raise
+
+
+def write_blob(db, table, column, rowid, stream):
+    with db.blobopen(table, column, rowid) as blob:
+        while chunk := stream.read(CHUNK):
+            blob.write(chunk)
 
 
 class HomeworkFiles:
@@ -316,39 +403,12 @@ class HomeworkFiles:
 
     @staticmethod
     def content_length(request):
-        length = request.get("CONTENT_LENGTH", "")
-        require(length.isascii() and length.isdecimal() and len(length) < 9, "Укажите размер файла.")
-        return int(length)
+        return content_length(request)
 
     @contextmanager
     def receive_file(self, stream, name, size):
-        if isinstance(name, str):
-            name = name.strip()
-        require(text_field(name, 200) and not any(ord(ch) < 32 or ch in "/\\" for ch in name)
-                and PurePath(name).suffix.lower() in MIMES, "Выберите PDF, PNG, JPEG или DOCX.")
-        require(size > 0, "Файл пуст или обрезан.")
-        if size > MAX_FILE:
-            raise ApiError(413, "Файл превышает 10 МиБ.")
-        if shutil.disk_usage(self.store.path.parent).free < DISK_RESERVE + 4 * size:
-            raise ApiError(507, "На сервере недостаточно места для загрузки.")
-        try:
-            with tempfile.TemporaryFile(dir=self.store.path.parent) as content:
-                digest = hashlib.sha256()
-                remaining = size
-                while remaining:
-                    chunk = stream.read(min(remaining, CHUNK))
-                    require(chunk, "Не удалось получить файл целиком.")
-                    remaining -= len(chunk)
-                    digest.update(chunk)
-                    content.write(chunk)
-                content.seek(0)
-                mime = file_type(name, content, size)
-                content.seek(0)
-                yield UploadedFile(name, mime, size, digest.hexdigest(), content)
-        except (OSError, sqlite3.OperationalError) as error:
-            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL or getattr(error, "errno", None) == ENOSPC:
-                raise ApiError(507, "На сервере недостаточно места для загрузки.") from error
-            raise
+        with receive_file(self.store.path.parent, stream, name, size) as uploaded:
+            yield uploaded
 
     def upload(self, request, teacher, task, attachment):
         try:
@@ -369,27 +429,12 @@ class HomeworkFiles:
     def save_assignment(self, request, board_id):
         with self.store.connect() as db:
             self.app.teacher(db, request)
-        if request.get("CONTENT_TYPE", "").split(";")[0].strip() != ASSIGNMENT_CONTENT_TYPE:
-            raise ApiError(415, "Укажите данные задания и файл.")
-        length = self.content_length(request)
-        if length > MAX_FILE + MAX_METADATA + 4:
-            raise ApiError(413, "Файл превышает 10 МиБ.")
-        stream = request["wsgi.input"]
-        require(length > 4, "Не удалось получить данные задания.")
-        # A big-endian metadata length and a JSON record precede the streamed file.
-        prefix = stream.read(4)
-        require(len(prefix) == 4)
-        metadata_length = int.from_bytes(prefix, "big")
-        require(0 < metadata_length <= MAX_METADATA and metadata_length < length - 4)
-        metadata = stream.read(metadata_length)
-        require(len(metadata) == metadata_length)
-        try:
-            data = json.loads(metadata)
-        except (ValueError, RecursionError):
-            raise ApiError(400, "Некорректные данные задания.") from None
-        require(isinstance(data, dict) and is_uuid(data.get("attachment"))
-                and is_uuid(data.get("id")) and "action" not in data)
-        with self.receive_file(stream, data.get("filename"), length - 4 - metadata_length) as uploaded:
+        data, stream, file_size = read_prefixed_upload(
+            request, ASSIGNMENT_CONTENT_TYPE, "Укажите данные задания и файл.",
+            "Не удалось получить данные задания.", "Некорректные данные задания.",
+        )
+        require(is_uuid(data.get("attachment")) and is_uuid(data.get("id")) and "action" not in data)
+        with self.receive_file(stream, data.get("filename"), file_size) as uploaded:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 board, _ = self.app.access(db, request, board_id)
@@ -429,9 +474,7 @@ class HomeworkFiles:
                VALUES (?,?,?,?,?,?,?,zeroblob(?))""",
             (attachment, task, attempt, uploaded.name, uploaded.mime, uploaded.size, uploaded.checksum, uploaded.size),
         )
-        with db.blobopen("homework_files", "data", inserted.lastrowid) as blob:
-            while chunk := uploaded.content.read(CHUNK):
-                blob.write(chunk)
+        write_blob(db, "homework_files", "data", inserted.lastrowid, uploaded.content)
         return self.app.json({"id": attachment, "name": uploaded.name, "size": uploaded.size}, 201)
 
     def remove(self, request, teacher, task, attachment):
