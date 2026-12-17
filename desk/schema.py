@@ -1,4 +1,4 @@
-DATABASE_VERSION = 10
+DATABASE_VERSION = 11
 
 SCHOOL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -171,5 +171,33 @@ MIGRATIONS = {
             created INTEGER NOT NULL
         );
         CREATE INDEX self_study_materials_topic ON self_study_materials(topic);
+    """,
+    11: """
+        ALTER TABLE homework_files ADD COLUMN author TEXT NOT NULL DEFAULT 'teacher';
+        ALTER TABLE homework_files ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
+        UPDATE homework_files
+        SET author = CASE WHEN attempt IS NULL THEN 'teacher' ELSE 'student' END,
+            created = CASE
+                WHEN attempt IS NULL THEN 0
+                ELSE COALESCE((SELECT updated FROM homework_attempts WHERE id = homework_files.attempt), 0)
+            END;
+        ALTER TABLE homework_attempts ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+        UPDATE homework_attempts
+        SET version = (
+            SELECT count(*) FROM homework_attempts b
+            WHERE b.homework = homework_attempts.homework
+              AND (
+                (CASE WHEN b.status = 'draft' THEN 1 ELSE 0 END)
+                    < (CASE WHEN homework_attempts.status = 'draft' THEN 1 ELSE 0 END)
+                OR (
+                    (CASE WHEN b.status = 'draft' THEN 1 ELSE 0 END)
+                        = (CASE WHEN homework_attempts.status = 'draft' THEN 1 ELSE 0 END)
+                    AND (
+                        b.submitted < homework_attempts.submitted
+                        OR (b.submitted = homework_attempts.submitted AND b.rowid <= homework_attempts.rowid)
+                    )
+                )
+              )
+        );
     """,
 }

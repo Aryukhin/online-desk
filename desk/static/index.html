@@ -521,8 +521,18 @@
         </fieldset>
         <label for="homework-text">Что сделать (необязательно при наличии файла)</label>
         <textarea id="homework-text" rows="4" maxlength="4000"></textarea>
-        <label for="homework-initial-file">Файл с заданием</label>
-        <input id="homework-initial-file" type="file" accept=".pdf,.docx,.jpg,.jpeg,.png">
+        <div id="homework-form-materials-wrap" hidden>
+          <h3>Прикреплённые файлы</h3>
+          <ul id="homework-form-uploaded" class="homework-files"></ul>
+        </div>
+        <div id="homework-initial-drop" class="file-drop">
+          <label for="homework-initial-file">Файлы к заданию</label>
+          <input id="homework-initial-file" type="file" multiple accept=".pdf,.docx,.jpg,.jpeg,.png">
+          <small id="homework-initial-limits"></small>
+        </div>
+        <input id="homework-form-replace-picker" type="file" accept=".pdf,.docx,.jpg,.jpeg,.png"
+               aria-label="Заменить файл задания" hidden>
+        <ul id="homework-initial-queue" class="homework-upload-queue" hidden></ul>
         <p id="homework-initial-status" role="status"></p>
         <label for="homework-due">Срок сдачи по местному времени</label>
         <input id="homework-due" type="datetime-local" required>
@@ -583,6 +593,9 @@
       <input id="homework-file-picker" type="file" multiple accept=".pdf,.docx,.jpg,.jpeg,.png">
       <small id="homework-upload-help"></small>
     </div>
+    <input id="homework-replace-picker" type="file" accept=".pdf,.docx,.jpg,.jpeg,.png"
+           aria-label="Заменить файл" hidden>
+    <ul id="homework-upload-queue" class="homework-upload-queue" hidden></ul>
     <section id="homework-attempt-history" hidden>
       <h3>История сдачи</h3>
       <div id="homework-attempts" class="school-form"></div>

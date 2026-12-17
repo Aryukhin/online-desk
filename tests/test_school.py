@@ -1,9 +1,11 @@
 import json
+import shutil
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import BytesIO
@@ -12,6 +14,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from PIL import Image
 
@@ -32,6 +35,47 @@ def synthetic_pdf(title="test"):
     with Image.new("RGB", (8, 8), "white") as image:
         image.save(buffer, format="PDF", title=title)
     return buffer.getvalue()
+
+
+def synthetic_docx(text="Homework", *, missing_part=None, bad_content_types=False, encrypted=False, zip_bomb=False):
+    buffer = BytesIO()
+    content_type = (
+        "application/octet-stream"
+        if bad_content_types
+        else "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    )
+    parts = {
+        "[Content_Types].xml": (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            f'<Override PartName="/word/document.xml" ContentType="{content_type}"/>'
+            "</Types>"
+        ).encode(),
+        "_rels/.rels": (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>'
+        ).encode(),
+        "word/document.xml": (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            f'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"
+        ).encode(),
+    }
+    if missing_part:
+        parts.pop(missing_part, None)
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+        if zip_bomb:
+            archive.writestr("word/bomb.xml", b"\x00" * (52 * 1024 * 1024))
+    raw = bytearray(buffer.getvalue())
+    if encrypted:
+        local = raw.find(b"PK\x03\x04")
+        central = raw.find(b"PK\x01\x02")
+        assert local != -1 and central != -1
+        raw[local + 6] |= 1
+        raw[central + 8] |= 1
+    return bytes(raw)
 
 
 class FakeMessenger:
@@ -1416,6 +1460,536 @@ class SchoolTests(unittest.TestCase):
         }))
         after_stale_review = self.teacher.call(teacher_files)
         self.assertEqual((after_stale_review["status"], after_stale_review["revision"]), ("submitted", reopened["revision"]))
+
+    def test_schema_v11_migration_backfills_author_created_and_attempt_versions(self):
+        legacy_db = self.database.parent / "v10.sqlite3"
+        task_a = self.task(int(time.time()) + 3600, "Задание A")
+        task_b = self.task(int(time.time()) + 7200, "Задание B")
+        pdf = synthetic_pdf("legacy-v10")
+
+        with closing(sqlite3.connect(self.database)) as source, closing(sqlite3.connect(legacy_db)) as db:
+            source.backup(db)
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("DROP TABLE homework_files")
+            db.execute("DROP TABLE homework_attempts")
+            db.execute("""
+                CREATE TABLE homework_attempts (
+                    id TEXT PRIMARY KEY,
+                    homework TEXT NOT NULL REFERENCES homework(id) ON DELETE CASCADE,
+                    submitted INTEGER NOT NULL DEFAULT 0,
+                    comment TEXT NOT NULL DEFAULT '',
+                    review TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'draft',
+                    updated INTEGER NOT NULL,
+                    review_due INTEGER
+                )
+            """)
+            db.execute("CREATE INDEX homework_attempts_task ON homework_attempts(homework,status)")
+            db.execute("""
+                CREATE TABLE homework_files (
+                    id TEXT PRIMARY KEY,
+                    homework TEXT NOT NULL REFERENCES homework(id) ON DELETE CASCADE,
+                    attempt TEXT REFERENCES homework_attempts(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    checksum TEXT NOT NULL,
+                    data BLOB NOT NULL
+                )
+            """)
+            db.execute("CREATE INDEX homework_files_task ON homework_files(homework)")
+
+            draft_a, sub1_a, sub2_a, sub1_b = identity(), identity(), identity(), identity()
+            # Insert draft BEFORE submitted attempts to ensure migration still assigns draft last.
+            db.execute(
+                "INSERT INTO homework_attempts (id,homework,submitted,comment,review,status,updated) VALUES (?,?,?,?,?,?,?)",
+                (draft_a, task_a, 0, "", "", "draft", 1700000300),
+            )
+            db.execute(
+                "INSERT INTO homework_attempts (id,homework,submitted,comment,review,status,updated) VALUES (?,?,?,?,?,?,?)",
+                (sub2_a, task_a, 1700000200, "Вторая", "", "returned", 1700000250),
+            )
+            db.execute(
+                "INSERT INTO homework_attempts (id,homework,submitted,comment,review,status,updated) VALUES (?,?,?,?,?,?,?)",
+                (sub1_a, task_a, 1700000100, "Первая", "Исправьте", "returned", 1700000150),
+            )
+            db.execute(
+                "INSERT INTO homework_attempts (id,homework,submitted,comment,review,status,updated) VALUES (?,?,?,?,?,?,?)",
+                (sub1_b, task_b, 1700000400, "B1", "", "submitted", 1700000450),
+            )
+
+            teacher_f, student_f1, student_fd = identity(), identity(), identity()
+            for fid, hw, att, name in [
+                (teacher_f, task_a, None, "Условие.pdf"),
+                (student_f1, task_a, sub1_a, "Ответ1.pdf"),
+                (student_fd, task_a, draft_a, "Черновик.pdf"),
+            ]:
+                db.execute(
+                    "INSERT INTO homework_files (id,homework,attempt,name,mime,size,checksum,data) VALUES (?,?,?,?,?,?,?,?)",
+                    (fid, hw, att, name, "application/pdf", len(pdf), "0" * 64, pdf),
+                )
+            db.execute("PRAGMA user_version=10")
+            db.commit()
+
+        with Store(legacy_db).connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], DATABASE_VERSION)
+            versions_a = {
+                row["id"]: row["version"]
+                for row in db.execute("SELECT id,version FROM homework_attempts WHERE homework=?", (task_a,))
+            }
+            self.assertEqual(versions_a, {sub1_a: 1, sub2_a: 2, draft_a: 3})
+            self.assertEqual(
+                db.execute("SELECT version FROM homework_attempts WHERE id=?", (sub1_b,)).fetchone()[0], 1,
+            )
+            files_map = {
+                row["id"]: (row["author"], row["created"])
+                for row in db.execute("SELECT id,author,created FROM homework_files")
+            }
+            self.assertEqual(files_map[teacher_f], ("teacher", 0))
+            self.assertEqual(files_map[student_f1], ("student", 1700000150))
+            self.assertEqual(files_map[student_fd], ("student", 1700000300))
+
+        # Verify live API populates and exposes author, created, version, and limits.
+        teacher_files = f"/api/students/homework/{task_a}/files"
+        student_files = f"/api/student/homework/{task_a}/files"
+        t_file, s_file, att1, att2 = identity(), identity(), identity(), identity()
+        before = int(time.time())
+        with self.teacher.http.open(Request(
+            self.base + teacher_files + "/" + t_file + "?upload", pdf,
+            {"X-Desk-File-Name": quote("Материал.pdf")},
+        )) as reply:
+            uploaded_t = json.load(reply)
+        self.assertEqual(uploaded_t["author"], "teacher")
+        self.assertGreaterEqual(uploaded_t["created"], before)
+        with self.student.http.open(Request(
+            self.base + student_files + "/" + s_file + "?upload", pdf,
+            {"X-Desk-File-Name": quote("Решение.pdf"), "X-Desk-Attempt": att1},
+        )) as reply:
+            uploaded_s = json.load(reply)
+        self.assertEqual(uploaded_s["author"], "student")
+        self.assertGreaterEqual(uploaded_s["created"], before)
+        self.student.call(student_files + "?submit", {"attempt": att1})
+        self.teacher.call(teacher_files + "?review", {
+            "attempt": att1, "status": "returned", "comment": "Доработать",
+            "revision": self.teacher.call(teacher_files)["revision"],
+        })
+        self.student.call(student_files + "?submit", {"attempt": att2, "comment": "Попытка 2"})
+
+        meta = self.student.call(student_files)
+        self.assertEqual(meta["limits"], {"maxFile": MAX_FILE, "maxDocuments": homework_files_module.MAX_DOCUMENTS})
+        self.assertEqual(meta["files"][0]["author"], "teacher")
+        self.assertGreaterEqual(meta["files"][0]["created"], before)
+        self.assertEqual([a["version"] for a in meta["attempts"]], [1, 2])
+        self.assertEqual(meta["attempts"][0]["files"][0]["author"], "student")
+        self.assertGreaterEqual(meta["attempts"][0]["files"][0]["created"], before)
+
+    def test_homework_env_limits_and_self_study_defaults(self):
+        # Defaults via authenticated teacher endpoint; student and anonymous rejected.
+        self.assertEqual(
+            self.teacher.call("/api/students/homework-limits"),
+            {"maxFile": 10 * 1024 * 1024, "maxDocuments": 5},
+        )
+        self.assert_http(401, lambda: self.student.call("/api/students/homework-limits"))
+        self.assert_http(401, lambda: Client(self.base).call("/api/students/homework-limits"))
+
+        task = self.task(int(time.time()) + 3600, "Проверка лимитов")
+        teacher_files = f"/api/students/homework/{task}/files"
+        student_files = f"/api/student/homework/{task}/files"
+        small_pdf = synthetic_pdf("small")
+        big_pdf = synthetic_pdf("big-" + "x" * 2048)
+        self.assertGreater(len(big_pdf), len(small_pdf))
+        photo_buf = BytesIO()
+        with Image.new("RGB", (20, 20), "green") as img:
+            img.save(photo_buf, "PNG")
+        small_png = photo_buf.getvalue()
+
+        def upload_hw(client, endpoint, name, data, attempt=None):
+            headers = {"X-Desk-File-Name": quote(name)}
+            if attempt:
+                headers["X-Desk-Attempt"] = attempt
+            with client.http.open(Request(self.base + endpoint + "/" + identity() + "?upload", data, headers)) as r:
+                return r.status, json.load(r)
+
+        max_file_override = max(len(small_pdf), len(small_png)) + 64
+        self.assertLess(max_file_override, len(big_pdf))
+
+        with patch.dict("os.environ", {
+            "DESK_HOMEWORK_MAX_FILE": str(max_file_override),
+            "DESK_HOMEWORK_MAX_DOCUMENTS": "2",
+            "DESK_HOMEWORK_MAX_TOTAL": str(len(small_pdf) * 10 + len(small_png) * 5),
+            "DESK_HOMEWORK_DISK_RESERVE": "1024",
+        }):
+            self.assertEqual(
+                self.teacher.call("/api/students/homework-limits"),
+                {"maxFile": max_file_override, "maxDocuments": 2},
+            )
+            self.assertEqual(
+                self.student.call(student_files)["limits"],
+                {"maxFile": max_file_override, "maxDocuments": 2},
+            )
+            # Over DESK_HOMEWORK_MAX_FILE -> 413
+            self.assert_http(413, lambda: upload_hw(self.teacher, teacher_files, "large.pdf", big_pdf))
+            # Up to DESK_HOMEWORK_MAX_DOCUMENTS=2 teacher files succeed, 3rd -> 409
+            upload_hw(self.teacher, teacher_files, "t1.pdf", small_pdf)
+            upload_hw(self.teacher, teacher_files, "t2.pdf", small_pdf)
+            self.assert_http(409, lambda: upload_hw(self.teacher, teacher_files, "t3.pdf", small_pdf))
+
+            # Student documents capped at 2, while student photos remain unlimited!
+            draft = identity()
+            upload_hw(self.student, student_files, "s1.pdf", small_pdf, draft)
+            upload_hw(self.student, student_files, "s2.pdf", small_pdf, draft)
+            self.assert_http(409, lambda: upload_hw(self.student, student_files, "s3.pdf", small_pdf, draft))
+            for idx in range(4):
+                upload_hw(self.student, student_files, f"photo-{idx}.png", small_png, draft)
+
+            # Self-study defaults remain unaffected by DESK_HOMEWORK_* overrides!
+            status_ss, _ = self._upload_self_study_file(
+                self.teacher,
+                {"id": identity(), "title": "Крупный файл", "filename": "big.pdf"},
+                big_pdf,
+            )
+            self.assertEqual(status_ss, 201)
+
+        # Total quota 507 via DESK_HOMEWORK_MAX_TOTAL
+        with patch.dict("os.environ", {"DESK_HOMEWORK_MAX_TOTAL": str(len(small_pdf) * 2)}):
+            self.assert_http(507, lambda: upload_hw(self.student, student_files, "quota.png", small_png, draft))
+
+        # Disk reserve 507 via DESK_HOMEWORK_DISK_RESERVE + mocked disk_usage
+        usage = namedtuple("usage", ["total", "used", "free"])
+        with patch.dict("os.environ", {"DESK_HOMEWORK_DISK_RESERVE": "500000"}), patch(
+            "desk.homework_files.shutil.disk_usage", return_value=usage(1_000_000, 600_000, 400_000),
+        ):
+            before_files = set(self.database.parent.iterdir())
+            self.assert_http(507, lambda: upload_hw(self.student, student_files, "disk.png", small_png, draft))
+            self.assertEqual(set(self.database.parent.iterdir()), before_files)
+
+    def test_homework_file_transactional_replacement(self):
+        task = self.task(int(time.time()) + 3600, "Замена файлов")
+        other_task = self.task(int(time.time()) + 3600, "Другое задание")
+        teacher_files = f"/api/students/homework/{task}/files"
+        student_files = f"/api/student/homework/{task}/files"
+        other_teacher_files = f"/api/students/homework/{other_task}/files"
+
+        pdf_a = synthetic_pdf("version-a")
+        pdf_b = synthetic_pdf("version-b-replacement")
+        pdf_c = synthetic_pdf("version-c")
+        photo_buf = BytesIO()
+        with Image.new("RGB", (24, 24), "red") as img:
+            img.save(photo_buf, "PNG")
+        png_bytes = photo_buf.getvalue()
+
+        def upload_file(client, endpoint, fid, name, data, *, attempt=None, replace=None):
+            headers = {"X-Desk-File-Name": quote(name)}
+            if attempt:
+                headers["X-Desk-Attempt"] = attempt
+            if replace:
+                headers["X-Desk-Replace"] = replace
+            with client.http.open(Request(self.base + endpoint + "/" + fid + "?upload", data, headers)) as r:
+                return r.status, json.load(r)
+
+        def download_bytes(client, url):
+            with client.http.open(self.base + url) as r:
+                return r.read()
+
+        # Teacher fills capacity (2/2) and replaces at BOTH document capacity AND total storage capacity.
+        t1, t2, t1_new = identity(), identity(), identity()
+        other_t = identity()
+        upload_file(self.teacher, other_teacher_files, other_t, "other.pdf", pdf_a)
+        with patch.dict("os.environ", {
+            "DESK_HOMEWORK_MAX_DOCUMENTS": "2",
+            "DESK_HOMEWORK_MAX_TOTAL": str(len(pdf_a) * 2 + len(pdf_b)),
+        }):
+            upload_file(self.teacher, teacher_files, t1, "mat1.pdf", pdf_a)
+            upload_file(self.teacher, teacher_files, t2, "mat2.pdf", pdf_a)
+            # At capacity, adding a 3rd fails
+            self.assert_http(409, lambda: upload_file(self.teacher, teacher_files, identity(), "mat3.pdf", pdf_a))
+            # Replacing t1 with pdf_b succeeds at capacity (old file excluded from doc count & total quota!)
+            status, body = upload_file(self.teacher, teacher_files, t1_new, "mat1-v2.pdf", pdf_b, replace=t1)
+            self.assertEqual(status, 201)
+            self.assertEqual((body["id"], body["name"], body["author"]), (t1_new, "mat1-v2.pdf", "teacher"))
+            # Idempotent retry of same replacement returns 200 without duplicating or 404
+            retry_status, retry_body = upload_file(self.teacher, teacher_files, t1_new, "mat1-v2.pdf", pdf_b, replace=t1)
+            self.assertEqual(retry_status, 200)
+            self.assertEqual(retry_body["id"], t1_new)
+            # Old file is gone, new file downloads new bytes
+            self.assert_http(404, lambda: download_bytes(self.teacher, teacher_files + "/" + t1))
+            self.assertEqual(download_bytes(self.teacher, teacher_files + "/" + t1_new), pdf_b)
+            self.assertEqual({f["id"] for f in self.teacher.call(teacher_files)["files"]}, {t1_new, t2})
+
+            # Failed replacements roll back and keep original intact (415 invalid, 507 quota, simulated DB write error)
+            self.assert_http(415, lambda: upload_file(
+                self.teacher, teacher_files, identity(), "bad.pdf", b"not a pdf", replace=t1_new,
+            ))
+            huge_pdf = synthetic_pdf("quota-" + "z" * 4096)
+            self.assert_http(507, lambda: upload_file(
+                self.teacher, teacher_files, identity(), "huge.pdf", huge_pdf, replace=t1_new,
+            ))
+            full_err = sqlite3.OperationalError("database or disk is full")
+            full_err.sqlite_errorcode = sqlite3.SQLITE_FULL
+            with patch("desk.homework_files.write_blob", side_effect=full_err):
+                self.assert_http(507, lambda: upload_file(
+                    self.teacher, teacher_files, identity(), "rollback.pdf", pdf_c, replace=t1_new,
+                ))
+            self.assertEqual(download_bytes(self.teacher, teacher_files + "/" + t1_new), pdf_b)
+            self.assertEqual({f["id"] for f in self.teacher.call(teacher_files)["files"]}, {t1_new, t2})
+
+            # Cross-task replacement is rejected
+            self.assert_http(404, lambda: upload_file(
+                self.teacher, teacher_files, identity(), "cross.pdf", pdf_a, replace=other_t,
+            ))
+            self.assertEqual(download_bytes(self.teacher, other_teacher_files + "/" + other_t), pdf_a)
+
+        # File-only homework: replacing the sole material succeeds atomically.
+        file_only_task, only_old, only_new = identity(), identity(), identity()
+        meta = json.dumps({
+            "id": file_only_task, "student": self.alice, "text": "", "due": int(time.time()) + 3600,
+            "create": True, "filename": "only.pdf", "attachment": only_old,
+        }).encode()
+        with self.teacher.http.open(Request(
+            self.base + self.path + "/homework-with-file",
+            len(meta).to_bytes(4, "big") + meta + pdf_a,
+            {"Content-Type": ASSIGNMENT_CONTENT_TYPE, "X-Desk-Client": self.teacher.actor},
+        )) as r:
+            self.assertEqual(r.status, 200)
+        only_endpoint = f"/api/students/homework/{file_only_task}/files"
+        st_only, _ = upload_file(self.teacher, only_endpoint, only_new, "only-v2.pdf", pdf_b, replace=only_old)
+        self.assertEqual(st_only, 201)
+        self.assertEqual([f["id"] for f in self.teacher.call(only_endpoint)["files"]], [only_new])
+
+        # Student draft replacement at capacity, cross-role isolation, and submitted-attempt protection.
+        draft = identity()
+        s1, s2, sp, s1_new = identity(), identity(), identity(), identity()
+        with patch.dict("os.environ", {"DESK_HOMEWORK_MAX_DOCUMENTS": "2"}):
+            upload_file(self.student, student_files, s1, "ans1.pdf", pdf_a, attempt=draft)
+            upload_file(self.student, student_files, s2, "ans2.pdf", pdf_a, attempt=draft)
+            upload_file(self.student, student_files, sp, "snap.png", png_bytes, attempt=draft)
+            # Teacher cannot replace student draft file; student cannot replace teacher material
+            self.assert_http(404, lambda: upload_file(
+                self.teacher, teacher_files, identity(), "steal.pdf", pdf_c, replace=s1,
+            ))
+            self.assert_http(404, lambda: upload_file(
+                self.student, student_files, identity(), "tamper.pdf", pdf_c, attempt=draft, replace=t2,
+            ))
+            # Student cannot replace a photo with a 3rd document when already at 2/2 documents
+            self.assert_http(409, lambda: upload_file(
+                self.student, student_files, identity(), "third.pdf", pdf_c, attempt=draft, replace=sp,
+            ))
+            self.assertEqual(download_bytes(self.student, student_files + "/" + sp), png_bytes)
+            # Replacing a draft document with another document succeeds at capacity
+            st_rep, _ = upload_file(self.student, student_files, s1_new, "ans1-v2.pdf", pdf_c, attempt=draft, replace=s1)
+            self.assertEqual(st_rep, 201)
+            st_rep_retry, _ = upload_file(
+                self.student, student_files, s1_new, "ans1-v2.pdf", pdf_c, attempt=draft, replace=s1,
+            )
+            self.assertEqual(st_rep_retry, 200)
+            self.assert_http(404, lambda: download_bytes(self.student, student_files + "/" + s1))
+            self.assertEqual(download_bytes(self.student, student_files + "/" + s1_new), pdf_c)
+
+        # Once submitted and returned, previous attempt files cannot be replaced.
+        self.student.call(student_files + "?submit", {"attempt": draft})
+        self.teacher.call(teacher_files + "?review", {
+            "attempt": draft, "status": "returned", "comment": "Проверить",
+            "revision": self.teacher.call(teacher_files)["revision"],
+        })
+        draft2 = identity()
+        self.assert_http(404, lambda: upload_file(
+            self.student, student_files, identity(), "mutate-old.pdf", pdf_a, attempt=draft2, replace=s1_new,
+        ))
+        self.assertEqual(download_bytes(self.student, student_files + "/" + s1_new), pdf_c)
+
+    def test_homework_file_formats_size_bounds_identical_names_and_truncation(self):
+        task = self.task(int(time.time()) + 3600, "Форматы и границы")
+        teacher_files = f"/api/students/homework/{task}/files"
+
+        def upload_raw(fid, name, data, length_override=None):
+            headers = {"X-Desk-File-Name": quote(name)}
+            if length_override is not None:
+                headers["Content-Length"] = str(length_override)
+            with self.teacher.http.open(Request(self.base + teacher_files + "/" + fid + "?upload", data, headers)) as r:
+                return r.status, json.load(r)
+
+        # Valid DOCX succeeds and downloads identically with OOXML MIME.
+        good_docx = synthetic_docx("Задача 1")
+        docx_id = identity()
+        status, meta = upload_raw(docx_id, "Работа.docx", good_docx)
+        self.assertEqual(status, 201)
+        self.assertEqual(meta["mime"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        with self.teacher.http.open(self.base + teacher_files + "/" + docx_id) as reply:
+            self.assertEqual(reply.headers["Content-Type"], meta["mime"])
+            self.assertEqual(reply.read(), good_docx)
+
+        # Malformed, encrypted (ZIP-encrypted & OLE2-encrypted), and zip-bomb DOCX -> 415.
+        for bad_name, bad_bytes in [
+            ("plain.docx", b"not a zip at all"),
+            ("truncated.docx", good_docx[:40]),
+            ("no-doc.docx", synthetic_docx(missing_part="word/document.xml")),
+            ("wrong-ct.docx", synthetic_docx(bad_content_types=True)),
+            ("zip-encrypted.docx", synthetic_docx(encrypted=True)),
+            ("ole-encrypted.docx", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 512),
+            ("bomb.docx", synthetic_docx(zip_bomb=True)),
+        ]:
+            self.assert_http(415, lambda n=bad_name, b=bad_bytes: upload_raw(identity(), n, b))
+
+        # Invalid PNG and JPEG bytes -> 415.
+        valid_png_buf = BytesIO()
+        with Image.new("RGB", (8, 8), "blue") as img:
+            img.save(valid_png_buf, "PNG")
+        valid_png = valid_png_buf.getvalue()
+        valid_jpg_buf = BytesIO()
+        with Image.new("RGB", (8, 8), "blue") as img:
+            img.save(valid_jpg_buf, "JPEG")
+        valid_jpg = valid_jpg_buf.getvalue()
+        for bad_name, bad_bytes in [
+            ("garbage.png", b"not-a-png-file"),
+            ("no-iend.png", valid_png[:-12]),
+            ("spoofed.png", valid_jpg),
+            ("garbage.jpg", b"not-a-jpeg-file"),
+            ("no-eoi.jpg", valid_jpg[:-2]),
+            ("spoofed.jpeg", valid_png),
+        ]:
+            self.assert_http(415, lambda n=bad_name, b=bad_bytes: upload_raw(identity(), n, b))
+
+        # Size bounds: 0-byte -> 400, > MAX_FILE -> 413.
+        self.assert_http(400, lambda: upload_raw(identity(), "empty.pdf", b""))
+        self.assert_http(413, lambda: upload_raw(
+            identity(), "oversized.pdf", synthetic_pdf("over"), length_override=MAX_FILE + 1,
+        ))
+
+        # Identical filenames produce distinct IDs and distinct downloadable contents.
+        pdf1 = synthetic_pdf("same-name-first")
+        pdf2 = synthetic_pdf("same-name-second")
+        self.assertNotEqual(pdf1, pdf2)
+        same1, same2 = identity(), identity()
+        upload_raw(same1, "Лист.pdf", pdf1)
+        upload_raw(same2, "Лист.pdf", pdf2)
+        self.assertEqual([f["name"] for f in self.teacher.call(teacher_files)["files"] if f["name"] == "Лист.pdf"],
+                         ["Лист.pdf", "Лист.pdf"])
+        with self.teacher.http.open(self.base + teacher_files + "/" + same1) as r1:
+            self.assertEqual(r1.read(), pdf1)
+        with self.teacher.http.open(self.base + teacher_files + "/" + same2) as r2:
+            self.assertEqual(r2.read(), pdf2)
+
+        # Truncated upload fails cleanly with 400, zero DB rows added, and zero leftover temp files.
+        from desk.web import App
+
+        app = App(Store(self.database, PASSWORD))
+        token = next(c.value for c in self.teacher.cookies if c.name == "desk_session")
+        before_dir = set(self.database.parent.iterdir())
+        with Store(self.database).connect() as db:
+            before_count = db.execute("SELECT count(*) FROM homework_files").fetchone()[0]
+        trunc_id = identity()
+        captured = []
+        body_iter = app(
+            {
+                "REQUEST_METHOD": "POST",
+                "PATH_INFO": teacher_files + "/" + trunc_id,
+                "QUERY_STRING": "upload",
+                "CONTENT_LENGTH": str(len(pdf1) + 512),
+                "HTTP_COOKIE": f"desk_session={token}",
+                "HTTP_X_DESK_FILE_NAME": quote("Обрезанный.pdf"),
+                "wsgi.url_scheme": "http",
+                "wsgi.input": BytesIO(pdf1),
+            },
+            lambda status_line, headers: captured.append(status_line),
+        )
+        list(body_iter)
+        self.assertTrue(captured and captured[0].startswith("400 "), captured)
+        self.assertEqual(set(self.database.parent.iterdir()), before_dir)
+        with Store(self.database).connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM homework_files").fetchone()[0], before_count)
+
+    def test_guest_bearer_invite_rejected_for_homework_files_and_revised_due_rearms_reminder(self):
+        now = int(time.time())
+        due_initial = now + 3600
+        due_revised = now + 7200
+        task = self.task(due_initial, "Приватность и напоминание")
+        teacher_files = f"/api/students/homework/{task}/files"
+        student_files = f"/api/student/homework/{task}/files"
+        pdf = synthetic_pdf("private-material")
+        file_id = identity()
+        with self.teacher.http.open(Request(
+            self.base + teacher_files + "/" + file_id + "?upload", pdf,
+            {"X-Desk-File-Name": quote("Приватный.pdf")},
+        )) as reply:
+            self.assertEqual(reply.status, 201)
+
+        # Guest with valid Bearer invite token can access board sync, but is denied all homework file routes!
+        invite = self.teacher.call(self.path + "/sync")["invite"]
+        guest = Client(self.base, invite)
+        self.assertEqual(guest.call(self.path + "/sync")["title"], "Урок 1")
+        for target_path in (
+            student_files + "/" + file_id,
+            teacher_files + "/" + file_id,
+            student_files,
+            teacher_files,
+            "/api/students/homework-limits",
+        ):
+            self.assert_http(401, lambda p=target_path: guest.http.open(Request(
+                self.base + p, headers={"Authorization": "Bearer " + invite},
+            )))
+        # Even alongside a teacher session cookie, Bearer invite header is rejected with 403 on teacher routes.
+        self.assert_http(403, lambda: self.teacher.http.open(Request(
+            self.base + teacher_files + "/" + file_id, headers={"Authorization": "Bearer " + invite},
+        )))
+
+        # Reminder re-arming with revised due date on return:
+        # 1. Initial reminder fires once.
+        code = self.bind()
+        self.student.call("/api/student/phone/confirm", {"code": code})
+        sent_messages = []
+        store = Store(self.database)
+        self.assertEqual(send_reminders(store, lambda *args: sent_messages.append(args), now=now), 1)
+        self.assertEqual(send_reminders(store, lambda *args: sent_messages.append(args), now=now), 0)
+        self.assertEqual(len(sent_messages), 1)
+
+        # 2. Student submits -> no reminder.
+        attempt = identity()
+        self.student.call(student_files + "?submit", {"attempt": attempt, "comment": "Сдаю"})
+        self.assertEqual(send_reminders(store, lambda *args: sent_messages.append(args), now=now), 0)
+
+        # 3. Teacher returns with revised future due date inside REMINDER_LEAD -> re-arms exactly one reminder!
+        rev = self.teacher.call(teacher_files)["revision"]
+        returned = self.teacher.call(teacher_files + "?review", {
+            "attempt": attempt, "status": "returned", "comment": "Поправьте решение", "due": due_revised, "revision": rev,
+        })
+        self.assertEqual((returned["status"], returned["due"]), ("returned", due_revised))
+        with store.connect() as db:
+            self.assertEqual(db.execute("SELECT reminder FROM homework WHERE id=?", (task,)).fetchone()[0], "pending")
+        self.assertEqual(send_reminders(store, lambda *args: sent_messages.append(args), now=now), 1)
+        self.assertEqual(send_reminders(store, lambda *args: sent_messages.append(args), now=now), 0)
+        self.assertEqual(len(sent_messages), 2)
+
+    def test_edit_text_only_homework_to_file_only_atomically(self):
+        due = int(time.time()) + 3600
+        task = self.task(due, "Исходный текст")
+        attachment = identity()
+        pdf = synthetic_pdf("converted-file-only")
+
+        def edit_with_file(content, **fields):
+            metadata = json.dumps({
+                "id": task, "create": False, "student": self.alice, "text": "", "due": due + 600,
+                "filename": "Только-файл.pdf", "attachment": attachment, **fields,
+            }).encode()
+            headers = {"Content-Type": ASSIGNMENT_CONTENT_TYPE, "X-Desk-Client": self.teacher.actor}
+            request = Request(self.base + self.path + "/homework-with-file",
+                              len(metadata).to_bytes(4, "big") + metadata + content, headers)
+            with self.teacher.http.open(request) as response:
+                return json.load(response)
+
+        # Invalid PDF must fail with 415 and preserve the original text-only assignment.
+        self.assert_http(415, lambda: edit_with_file(b"not-a-pdf"))
+        before = self.teacher.call(self.path + "/homework")["homework"]
+        self.assertEqual([(item["id"], item["text"], item["material_name"]) for item in before],
+                         [(task, "Исходный текст", None)])
+
+        # Valid PDF atomically clears text and attaches the file in one request, and is retry-idempotent.
+        self.assertEqual(edit_with_file(pdf), {"id": task})
+        self.assertEqual(edit_with_file(pdf), {"id": task})
+        after = self.teacher.call(self.path + "/homework")["homework"]
+        self.assertEqual([(item["id"], item["text"], item["material_name"]) for item in after],
+                         [(task, "", "Только-файл.pdf")])
+        meta = self.teacher.call(f"/api/students/homework/{task}/files")
+        self.assertEqual([f["id"] for f in meta["files"]], [attachment])
 
 
 if __name__ == "__main__":

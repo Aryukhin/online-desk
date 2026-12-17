@@ -1,4 +1,18 @@
-import { homeworkStatus, overdueBadge, saveHomeworkWithFile, setupHomeworkFiles, statusBadge } from "./homework-files.js";
+import {
+  DEFAULT_HOMEWORK_LIMITS,
+  bindDropzone,
+  createUploadQueue,
+  documentLimitError,
+  formatLimitsHint,
+  homeworkStatus,
+  normalizeLimits,
+  overdueBadge,
+  saveHomeworkWithFile,
+  setupHomeworkFiles,
+  statusBadge,
+  uploadHomeworkFile,
+  validateUploadFile,
+} from "./homework-files.js";
 import { showCourse } from "./learning.js";
 import { renderPlan } from "./plan.js";
 import { showSelfStudy } from "./self-study.js";
@@ -671,6 +685,298 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   const homeworkBoard = el("homework-target-board");
   const homeworkLesson = el("homework-target-lesson");
   const homeworkTargets = el("homework-targets");
+  const homeworkDialog = el("homework-dialog");
+  const homeworkInitialDrop = el("homework-initial-drop");
+  const homeworkInitialPicker = el("homework-initial-file");
+  const homeworkInitialLimits = el("homework-initial-limits");
+  const homeworkFormReplacePicker = el("homework-form-replace-picker");
+  let homeworkLimits = DEFAULT_HOMEWORK_LIMITS;
+  let homeworkReplaceTarget = null;
+  const homeworkQueue = createUploadQueue({
+    list: el("homework-initial-queue"),
+    onRetry: item => retryHomeworkFormItem(item),
+    onRemove: item => {
+      if (homework?.busy) return;
+      homeworkQueue.remove(item.id);
+      renderHomeworkFormFiles();
+    },
+  });
+
+  homeworkDialog.oncancel = event => {
+    if (homework?.busy) event.preventDefault();
+  };
+  homeworkDialog.onclose = () => {
+    if (!homework?.dirty) return;
+    homework.dirty = false;
+    if (homework.cabinet) {
+      Promise.resolve(teacherPortal("homework", { rethrow: false })).catch(() => {});
+    }
+  };
+
+  function homeworkFilesPath(taskId) {
+    return "/api/students/homework/" + taskId + "/files";
+  }
+
+  function renderHomeworkFormFiles() {
+    homeworkInitialLimits.textContent = formatLimitsHint(homeworkLimits, { student: false });
+    const uploaded = homework?.uploadedFiles || [];
+    const wrap = el("homework-form-materials-wrap");
+    const list = el("homework-form-uploaded");
+    const locked = Boolean(homework?.busy);
+    wrap.hidden = !uploaded.length;
+    if (uploaded.length) {
+      const base = homeworkFilesPath(homework.task);
+      list.replaceChildren(...uploaded.map(file => {
+        const row = node("li");
+        const download = node("a", "Скачать");
+        download.href = base + "/" + file.id;
+        download.setAttribute("aria-label", "Скачать " + file.name);
+        const replace = button("Заменить", () => {
+          if (homework?.busy) return;
+          homeworkReplaceTarget = file;
+          homeworkFormReplacePicker.value = "";
+          homeworkFormReplacePicker.click();
+        });
+        replace.disabled = locked;
+        replace.setAttribute("aria-label", "Заменить " + file.name);
+        const remove = button("Убрать", () => void removeHomeworkFormFile(file));
+        remove.disabled = locked;
+        remove.setAttribute("aria-label", "Убрать " + file.name);
+        row.append(
+          node("span", file.name),
+          node("small", Math.max(1, Math.ceil(file.size / 1024)) + " КБ"),
+          download,
+          replace,
+          remove,
+        );
+        return row;
+      }));
+    } else {
+      list.replaceChildren();
+    }
+    homeworkInitialDrop.hidden = uploaded.length >= homeworkLimits.maxDocuments;
+    homeworkInitialPicker.disabled = locked;
+    el("homework-new").disabled = locked;
+    for (const btn of el("homework-list").querySelectorAll("button")) {
+      btn.disabled = locked;
+    }
+    const closeBtn = homeworkDialog.querySelector('button[data-close="homework-dialog"]');
+    if (closeBtn) closeBtn.disabled = locked;
+    if (homework?.cabinet) {
+      homeworkTargets.disabled = locked || Boolean(homework.saved || homework.probeSaved);
+    }
+    homeworkQueue.render(locked);
+  }
+
+  function applyUploadedMaterial(editor, uploaded, replaceId = null) {
+    if (!editor || !uploaded?.id) return;
+    const files = [...(editor.uploadedFiles || [])];
+    if (replaceId) {
+      const idx = files.findIndex(entry => entry.id === replaceId);
+      if (idx >= 0) files.splice(idx, 1, uploaded);
+      else if (!files.some(entry => entry.id === uploaded.id)) files.push(uploaded);
+    } else {
+      const idx = files.findIndex(entry => entry.id === uploaded.id);
+      if (idx >= 0) files.splice(idx, 1, uploaded);
+      else files.push(uploaded);
+    }
+    editor.uploadedFiles = files;
+  }
+
+  async function loadHomeworkLimits(editor) {
+    try {
+      const raw = await api("/api/students/homework-limits");
+      if (homework !== editor || !homeworkDialog.open) return;
+      homeworkLimits = normalizeLimits(raw);
+      renderHomeworkFormFiles();
+    } catch {
+      // Fall back to default limits if request fails.
+    }
+  }
+
+  async function syncHomeworkFormMaterials(editor, taskId) {
+    const meta = await api(homeworkFilesPath(taskId));
+    if (homework !== editor || editor.task !== taskId || !homeworkDialog.open) return new Set();
+    editor.uploadedFiles = meta.files || [];
+    if (meta.limits) homeworkLimits = normalizeLimits(meta.limits);
+    const reconciled = homeworkQueue.reconcile(editor.uploadedFiles);
+    if (reconciled.size) {
+      editor.dirty = true;
+      homeworkQueue.clearDone();
+    }
+    renderHomeworkFormFiles();
+    return reconciled;
+  }
+
+  async function removeHomeworkFormFile(file) {
+    const editor = homework;
+    if (!editor?.saved || editor.busy) return;
+    const taskId = editor.task;
+    feedback("homework-error", "");
+    editor.busy = true;
+    renderHomeworkFormFiles();
+    try {
+      await api(homeworkFilesPath(taskId) + "/" + file.id + "?remove", {});
+      editor.dirty = true;
+      await syncHomeworkFormMaterials(editor, taskId);
+    } catch (error) {
+      feedback("homework-error", message(error));
+    } finally {
+      if (homework === editor) {
+        editor.busy = false;
+        renderHomeworkFormFiles();
+      }
+    }
+  }
+
+  async function uploadHomeworkFormItems(editor, taskId, itemsToRun, { isReplace = false, skipSync = false } = {}) {
+    const base = homeworkFilesPath(taskId);
+    const status = el("homework-initial-status");
+    let succeeded = 0;
+    let failed = 0;
+    if (itemsToRun.some(item => item.status === "error")) {
+      try {
+        const preReconciled = await syncHomeworkFormMaterials(editor, taskId);
+        for (const item of itemsToRun) {
+          if (preReconciled.has(item.id)) succeeded += 1;
+        }
+      } catch {
+        // Keep current state if refresh fails transiently.
+      }
+    }
+    const localReconciled = homeworkQueue.reconcile(editor.uploadedFiles);
+    if (localReconciled.size) {
+      editor.dirty = true;
+      homeworkQueue.clearDone();
+      for (const item of itemsToRun) {
+        if (localReconciled.has(item.id)) succeeded += 1;
+      }
+    }
+    let count = (editor.uploadedFiles || []).length;
+    for (const item of itemsToRun) {
+      if (homework !== editor || editor.task !== taskId) break;
+      if (item.status === "done") continue;
+      const validationError = validateUploadFile(item.file, homeworkLimits);
+      if (validationError) {
+        item.status = "error";
+        item.error = validationError;
+        failed += 1;
+        homeworkQueue.render(true);
+        continue;
+      }
+      const delta = item.replaceId ? 0 : 1;
+      if (count + delta > homeworkLimits.maxDocuments) {
+        item.status = "error";
+        item.error = documentLimitError(false, homeworkLimits.maxDocuments);
+        failed += 1;
+        homeworkQueue.render(true);
+        continue;
+      }
+      item.status = "uploading";
+      item.progress = 0;
+      item.error = "";
+      homeworkQueue.render(true);
+      try {
+        const uploaded = await uploadHomeworkFile(base, item, {}, percent => {
+          item.progress = percent;
+          status.textContent = item.name + " · " + percent + "%";
+          homeworkQueue.render(true);
+        });
+        applyUploadedMaterial(editor, uploaded, item.replaceId || null);
+        item.status = "done";
+        item.progress = 100;
+        count += delta;
+        succeeded += 1;
+        editor.dirty = true;
+        renderHomeworkFormFiles();
+      } catch (error) {
+        item.status = "error";
+        item.error = message(error);
+        failed += 1;
+        homeworkQueue.render(true);
+      }
+    }
+    if (!skipSync) {
+      try {
+        const postReconciled = await syncHomeworkFormMaterials(editor, taskId);
+        for (const item of itemsToRun) {
+          if (postReconciled.has(item.id)) {
+            failed = Math.max(0, failed - 1);
+            succeeded += 1;
+          }
+        }
+      } catch {
+        // Keep current state if refresh fails transiently.
+      }
+      homeworkQueue.clearDone();
+    }
+    if (!failed && succeeded && isReplace) {
+      status.textContent = "Файл заменён.";
+    } else if (!failed && succeeded) {
+      status.textContent = "Файлы сохранены.";
+    } else {
+      status.textContent = "";
+    }
+    return { succeeded, failed };
+  }
+
+  async function runHomeworkFormItemAction(itemsToRun, { isReplace = false } = {}) {
+    const editor = homework;
+    if (!editor?.saved || editor.busy) return;
+    const taskId = editor.task;
+    feedback("homework-error", "");
+    editor.busy = true;
+    const submitButtons = [...el("homework-form").querySelectorAll('button[type="submit"]')];
+    submitButtons.forEach(btn => { btn.disabled = true; });
+    renderHomeworkFormFiles();
+    try {
+      await uploadHomeworkFormItems(editor, taskId, itemsToRun, { isReplace });
+    } finally {
+      submitButtons.forEach(btn => { btn.disabled = false; });
+      if (homework === editor) {
+        editor.busy = false;
+        renderHomeworkFormFiles();
+      }
+    }
+  }
+
+  function retryHomeworkFormItem(item) {
+    const editor = homework;
+    if (!editor || editor.busy) return;
+    if (editor.saved) {
+      void runHomeworkFormItemAction([item], { isReplace: Boolean(item.replaceId) });
+    } else {
+      el("homework-form").requestSubmit();
+    }
+  }
+
+  function enqueueHomeworkFormFiles(files) {
+    const editor = homework;
+    const selected = [...files];
+    if (!editor || editor.busy || !selected.length || homeworkInitialDrop.hidden) return;
+    feedback("homework-error", "");
+    homeworkQueue.enqueue(selected);
+    renderHomeworkFormFiles();
+  }
+
+  bindDropzone(
+    homeworkInitialDrop,
+    enqueueHomeworkFormFiles,
+    () => Boolean(homework && !homework.busy && !homeworkInitialDrop.hidden),
+  );
+  homeworkInitialPicker.onchange = () => {
+    enqueueHomeworkFormFiles(homeworkInitialPicker.files);
+    homeworkInitialPicker.value = "";
+  };
+  homeworkFormReplacePicker.onchange = () => {
+    const target = homeworkReplaceTarget;
+    const file = homeworkFormReplacePicker.files[0];
+    homeworkReplaceTarget = null;
+    homeworkFormReplacePicker.value = "";
+    if (!target || !file || !homework?.saved || homework.busy) return;
+    const queued = homeworkQueue.enqueue([file], { replaceId: target.id, replaceName: target.name });
+    void runHomeworkFormItemAction(queued, { isReplace: true });
+  };
 
   function resetHomeworkOptions(select, placeholder) {
     select.replaceChildren(new Option(placeholder, ""));
@@ -734,6 +1040,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   }
 
   el("teacher-homework-new").onclick = async () => {
+    if (homework?.busy) return;
     const editor = { cabinet: true };
     homework = editor;
     feedback("teacher-homework-status", "");
@@ -759,14 +1066,29 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   homeworkBoard.onchange = loadHomeworkLessons;
 
   function editHomework(task) {
-    homework.task = task?.id || uid();
-    homework.create = !task;
-    homework.attachment = uid();
-    el("homework-initial-file").value = "";
+    const editor = homework;
+    if (!editor || editor.busy) return;
+    editor.task = task?.id || uid();
+    editor.create = !task;
+    editor.saved = Boolean(task);
+    editor.probeSaved = false;
+    editor.uploadedFiles = [];
+    editor.busy = false;
+    homeworkReplaceTarget = null;
+    homeworkQueue.clear();
+    homeworkInitialPicker.value = "";
+    el("homework-initial-status").textContent = "";
+    feedback("homework-error", "");
     el("homework-text").value = task?.text || "";
     el("homework-due").value = task ? localDate(task.due) : "";
     show("homework-form");
-    if (!homework.cabinet) el("homework-text").focus();
+    renderHomeworkFormFiles();
+    if (task) {
+      void syncHomeworkFormMaterials(editor, task.id).catch(() => {});
+    } else {
+      void loadHomeworkLimits(editor);
+    }
+    if (!editor.cabinet) el("homework-text").focus();
   }
 
   async function loadHomework() {
@@ -777,11 +1099,15 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     el("homework-assignee").textContent = student ? student.name : "Сначала назначьте ученика на доску.";
     rows("homework-list", tasks.map(task => homeworkRow(task, {
       ...(student ? { edit: editHomework, change: changeHomework, remove: item => changeHomework(item, "delete") } : {}),
-      files: item => openFiles(item, homework.readOnly, loadHomework),
+      files: item => {
+        if (homework?.busy) return;
+        return openFiles(item, homework.readOnly, loadHomework);
+      },
     })), "Заданий на этой доске пока нет.");
   }
 
   async function changeHomework(task, action) {
+    if (!homework || homework.busy) return;
     if (action === "delete" && !confirmHomeworkDeletion(task)) return;
     try {
       await boardApi(homework.id, "homework", { id: task.id, action, student: homework.student });
@@ -792,6 +1118,7 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   }
 
   async function openHomework(id, readOnly, report) {
+    if (homework?.busy) return;
     homework = { id, readOnly };
     show("homework-list");
     show("homework-targets", false);
@@ -807,48 +1134,215 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   }
 
   el("homework-new").onclick = () => editHomework();
-  el("homework-initial-file").onchange = () => { homework.attachment = uid(); };
   submit("homework-form", "homework-error", async (control) => {
     const due = Math.floor(new Date(el("homework-due").value).getTime() / 1000);
     const text = el("homework-text").value.trim();
     const editor = homework;
-    const student = editor.cabinet ? homeworkStudent.value : editor.student;
-    const board = editor.cabinet ? homeworkLesson.value || homeworkBoard.value : editor.id;
+    if (!editor || editor.busy) return;
+    const taskId = editor.task;
+    const student = editor.pinnedStudent || (editor.cabinet ? homeworkStudent.value : editor.student);
+    const board = editor.pinnedBoard || (editor.cabinet ? homeworkLesson.value || homeworkBoard.value : editor.id);
     if (editor.targetRequest) {
       throw Object.assign(new Error("Дождитесь загрузки списка."), { status: 400 });
     }
     if (!student || !board) {
       throw Object.assign(new Error("Выберите ученика и доску."), { status: 400 });
     }
-    const data = { id: editor.task, create: editor.create, student, text, due };
-    const picker = el("homework-initial-file");
     const status = el("homework-initial-status");
-    const file = picker.files[0];
-    if (file && (!file.size || file.size > 10 * 1024 * 1024)) {
-      throw Object.assign(new Error("Файл должен быть размером от 1 байта до 10 МиБ."), { status: 400 });
-    }
-    let result;
+    editor.busy = true;
+    renderHomeworkFormFiles();
+
+    let hadNetworkError = false;
     try {
-      homeworkTargets.disabled = true;
-      picker.disabled = true;
-      result = file
-        ? await saveHomeworkWithFile(board, data, file, editor.attachment, getClientId(),
-          percent => { status.textContent = "Загрузка файла · " + percent + "%"; })
-        : await boardApi(board, "homework", data);
+      if (homeworkQueue.hasErrors() && (editor.saved || editor.probeSaved)) {
+        try {
+          const meta = await api(homeworkFilesPath(taskId));
+          if (homework === editor && editor.task === taskId && homeworkDialog.open) {
+            if (!editor.saved) {
+              editor.saved = true;
+              editor.create = false;
+              editor.dirty = true;
+            }
+            editor.probeSaved = false;
+            editor.uploadedFiles = meta.files || [];
+            if (meta.limits) homeworkLimits = normalizeLimits(meta.limits);
+          }
+        } catch {
+          // Ignore 404 (not yet created) or transient refresh failure.
+        }
+      }
+      const preReconciled = homeworkQueue.reconcile(editor.uploadedFiles);
+      if (preReconciled.size) editor.dirty = true;
+      homeworkQueue.clearDone();
+
+      const pending = homeworkQueue.getItems().filter(item => item.status !== "done");
+      let count = (editor.uploadedFiles || []).length;
+      const validPending = [];
+      for (const item of pending) {
+        const validationError = validateUploadFile(item.file, homeworkLimits);
+        if (validationError) {
+          item.status = "error";
+          item.error = validationError;
+          continue;
+        }
+        const delta = item.replaceId ? 0 : 1;
+        if (count + delta > homeworkLimits.maxDocuments) {
+          item.status = "error";
+          item.error = documentLimitError(false, homeworkLimits.maxDocuments);
+          continue;
+        }
+        count += delta;
+        item.error = "";
+        validPending.push(item);
+      }
+      homeworkQueue.render(true);
+
+      const data = { id: taskId, create: !editor.saved, student, text, due };
+      const useAtomicFileSave = !editor.saved || (!text && !(editor.uploadedFiles || []).length);
+      if (!useAtomicFileSave) {
+        await boardApi(board, "homework", data);
+        editor.dirty = true;
+        if (validPending.length) {
+          await uploadHomeworkFormItems(editor, taskId, validPending, { skipSync: true });
+        }
+      } else if (!validPending.length) {
+        if (homeworkQueue.hasErrors()) {
+          return;
+        }
+        await boardApi(board, "homework", data);
+        editor.saved = true;
+        editor.create = false;
+        editor.dirty = true;
+      } else {
+        let metadataSaved = false;
+        const firstNewIndex = validPending.findIndex(item => !item.replaceId);
+        if (firstNewIndex === -1) {
+          await boardApi(board, "homework", data);
+          editor.saved = true;
+          editor.create = false;
+          editor.dirty = true;
+          metadataSaved = true;
+        }
+        const orderedPending = firstNewIndex > 0
+          ? [validPending[firstNewIndex], ...validPending.slice(0, firstNewIndex), ...validPending.slice(firstNewIndex + 1)]
+          : validPending;
+        for (const item of orderedPending) {
+          if (homework !== editor || editor.task !== taskId) break;
+          item.status = "uploading";
+          item.progress = 0;
+          item.error = "";
+          homeworkQueue.render(true);
+          if (!metadataSaved && !item.replaceId) {
+            try {
+              if (editor.cabinet) {
+                editor.pinnedStudent = student;
+                editor.pinnedBoard = board;
+              }
+              await saveHomeworkWithFile(board, data, item.file, item.id, getClientId(), percent => {
+                item.progress = percent;
+                status.textContent = item.name + " · " + percent + "%";
+                homeworkQueue.render(true);
+              });
+              metadataSaved = true;
+              editor.saved = true;
+              editor.create = false;
+              editor.dirty = true;
+              editor.probeSaved = false;
+              applyUploadedMaterial(editor, {
+                id: item.id, name: (item.file.name || "").trim(), mime: item.file.type || "", size: item.file.size,
+              });
+              item.status = "done";
+              item.progress = 100;
+              renderHomeworkFormFiles();
+            } catch (error) {
+              if (error.status && [413, 415, 507].includes(error.status)) {
+                item.status = "error";
+                item.error = message(error);
+                homeworkQueue.render(true);
+                continue;
+              }
+              if (!error.status) {
+                hadNetworkError = true;
+                if (!editor.saved) editor.probeSaved = true;
+                item.status = "error";
+                item.error = message(error);
+                homeworkQueue.render(true);
+                break;
+              }
+              if (!editor.saved && !editor.probeSaved) {
+                editor.pinnedStudent = null;
+                editor.pinnedBoard = null;
+              }
+              item.status = "pending";
+              item.progress = 0;
+              homeworkQueue.render(true);
+              throw error;
+            }
+          } else {
+            try {
+              const uploaded = await uploadHomeworkFile(homeworkFilesPath(taskId), item, {}, percent => {
+                item.progress = percent;
+                status.textContent = item.name + " · " + percent + "%";
+                homeworkQueue.render(true);
+              });
+              applyUploadedMaterial(editor, uploaded, item.replaceId || null);
+              item.status = "done";
+              item.progress = 100;
+              editor.dirty = true;
+              renderHomeworkFormFiles();
+            } catch (error) {
+              if (!error.status) hadNetworkError = true;
+              item.status = "error";
+              item.error = message(error);
+              homeworkQueue.render(true);
+            }
+          }
+        }
+      }
     } finally {
       status.textContent = "";
-      picker.disabled = false;
-      if (homework === editor && editor.cabinet) homeworkTargets.disabled = false;
+      if (homework === editor) {
+        if (editor.task === taskId && (editor.saved || hadNetworkError)) {
+          try {
+            const meta = await api(homeworkFilesPath(taskId));
+            if (homework === editor && editor.task === taskId && homeworkDialog.open) {
+              if (!editor.saved) {
+                editor.saved = true;
+                editor.create = false;
+                editor.dirty = true;
+              }
+              editor.probeSaved = false;
+              editor.uploadedFiles = meta.files || [];
+              if (meta.limits) homeworkLimits = normalizeLimits(meta.limits);
+              const reconciled = homeworkQueue.reconcile(editor.uploadedFiles);
+              if (reconciled.size) editor.dirty = true;
+            }
+          } catch {
+            // Keep existing list if task was not created or metadata reload fails transiently.
+          }
+        }
+        homeworkQueue.clearDone();
+        editor.busy = false;
+        renderHomeworkFormFiles();
+      }
     }
-    if (homework !== editor || !el("homework-dialog").open || editor.task !== data.id) return;
+
+    if (homework !== editor || editor.task !== taskId || !homeworkDialog.open) return;
+    if (homeworkQueue.hasErrors() || homeworkQueue.hasPending()) {
+      if (editor.saved && !editor.cabinet) {
+        await loadHomework().catch(() => {});
+      }
+      return;
+    }
     show("homework-form", false);
     const refresh = editor.cabinet ? options => teacherPortal("homework", options) : loadHomework;
+    editor.dirty = false;
     if (editor.cabinet) {
-      el("homework-dialog").close();
+      homeworkDialog.close();
       feedback("teacher-homework-status", "Задание сохранено.");
     }
     await refresh();
-    if (control?.id === "homework-save-files") await openFiles({ id: result.id, text }, false, refresh);
+    if (control?.id === "homework-save-files") await openFiles({ id: taskId, text }, false, refresh);
   });
 
   async function profileTab(tab, { rethrow = false } = {}) {
@@ -973,7 +1467,10 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   });
 
   for (const control of document.querySelectorAll("button[data-close]")) {
-    control.onclick = () => el(control.dataset.close).close();
+    control.onclick = () => {
+      if (control.dataset.close === "homework-dialog" && homework?.busy) return;
+      el(control.dataset.close).close();
+    };
   }
   return { assign, cabinet, editNotes, filterValues, listFilters, openHomework, openLessons, portal, register, requireStudent, roster, showTeacher, showTeacherError, teacherPortal };
 }

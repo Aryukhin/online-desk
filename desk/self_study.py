@@ -7,7 +7,9 @@ from datetime import date
 from urllib.parse import urlsplit
 
 from .homework_files import (
+    DISK_RESERVE,
     FileDownload,
+    MAX_FILE,
     MAX_TOTAL,
     download_headers,
     read_prefixed_upload,
@@ -519,6 +521,7 @@ class SelfStudy:
         data, stream, file_size = read_prefixed_upload(
             request, SELF_STUDY_FILE_CONTENT_TYPE, "Укажите данные материала и файл.",
             "Не удалось получить данные материала.", "Некорректные данные материала.",
+            max_file=MAX_FILE,
         )
         require(set(data) <= {"id", "topicId", "title", "description", "filename"})
         material_id = data.get("id")
@@ -530,7 +533,10 @@ class SelfStudy:
         require(text_field(description, 1000, allow_empty=True), "Сократите описание до 1000 символов.")
         title, description = title.strip(), description.strip()
 
-        with receive_file(self.store.path.parent, stream, data.get("filename"), file_size) as uploaded:
+        with receive_file(
+            self.store.path.parent, stream, data.get("filename"), file_size,
+            max_file=MAX_FILE, disk_reserve=DISK_RESERVE,
+        ) as uploaded:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 self.app.teacher(db, request)

@@ -52,6 +52,10 @@ class School:
         return row
 
     def route(self, request, method, path):
+        if path == "/api/students/homework-limits" and method == "GET":
+            with self.store.connect() as db:
+                self.app.teacher(db, request)
+            return self.app.json(self.files.client_limits())
         file_route = re.fullmatch(r"/api/(student|students)/homework/([^/]+)/files(?:/([^/]+))?", path)
         if file_route:
             role, task, attachment = file_route.groups()

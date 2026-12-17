@@ -442,7 +442,23 @@ button.plan-topic:hover:not(:disabled) { background: none; }
 .homework-files a { color: var(--blue); overflow-wrap: anywhere; }
 .homework-files li + li { border-top: 1px solid var(--line); }
 .homework-files button { margin-left: auto; }
-.file-drop { display: grid; gap: 8px; margin: 12px 0; border: 1px dashed #a5b7d4; border-radius: 10px; padding: 14px; }
+.file-drop { display: grid; gap: 8px; margin: 12px 0; border: 1px dashed #a5b7d4; border-radius: 10px; padding: 14px; transition: border-color .15s ease, background-color .15s ease; }
+.file-drop.drag-over { border-color: var(--blue); background: #eef4ff; }
+.homework-upload-queue { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 8px; }
+.homework-upload-item {
+  display: grid; gap: 6px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: #fbfcff; min-width: 0;
+}
+.homework-upload-item[data-status="error"] { border-color: #f1b8c0; background: #fff7f8; }
+.homework-upload-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.homework-upload-name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; flex: 1 1 10rem; }
+.homework-upload-head small, .homework-upload-state, .homework-upload-progress small { color: var(--muted); font-size: .84rem; }
+.homework-upload-progress { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.homework-upload-progress progress { flex: 1; height: 8px; min-width: 0; }
+.homework-upload-error { margin: 0; font-size: .88rem; }
+.homework-upload-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#homework-form-materials-wrap h3 { font-size: .95rem; margin: 4px 0; }
+.homework-attempt-version { font-size: .86rem; font-weight: 650; color: var(--ink); }
 #homework-attempts article { padding: 12px; border: 1px solid var(--line); border-radius: 10px; min-width: 0; display: grid; gap: 8px; }
 .homework-attempt-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
 .homework-attempt-header time { color: var(--muted); font-size: .86rem; }

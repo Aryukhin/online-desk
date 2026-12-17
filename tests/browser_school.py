@@ -920,10 +920,402 @@ def main():
                 assert status_code in (401, 403), (secret_url, status_code)
         anonymous_context.close()
 
+        run_desktop_homework_files_e2e(browser, url, "Newpass8", errors)
+
         assert not errors, errors
         assert not live_http, live_http
         print("Chrome passed: roster, enrollment, password reset, account switching, portal, homework, phone verification, self-study and guest compatibility")
         browser.close()
+
+
+def run_desktop_homework_files_e2e(browser, url, student_password, errors):
+    teacher_ctx = browser.new_context(viewport={"width": 1280, "height": 850}, accept_downloads=True)
+    student_ctx = browser.new_context(viewport={"width": 1280, "height": 850}, accept_downloads=True)
+    teacher = teacher_ctx.new_page()
+    student = student_ctx.new_page()
+    for page in (teacher, student):
+        page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        teacher.goto(url + "/teacher")
+        teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
+        teacher.get_by_role("button", name="Войти").click()
+        expect(teacher.get_by_role("heading", name="Сегодня")).to_be_visible()
+
+        # Create a dedicated lesson on the assigned board to verify lesson parity later.
+        teacher.get_by_role("link", name="Мои доски").click()
+        teacher.get_by_role("link", name="Прошлый урок").click()
+        expect(teacher.locator("#status")).to_have_text("Сохранено")
+        teacher.get_by_role("button", name="Занятия", exact=True).click()
+        teacher.get_by_label("Тема нового занятия").fill("Алгебра — файлы ДЗ")
+        teacher.get_by_role("button", name="Создать занятие").click()
+        expect(teacher.locator("#board-title")).to_have_text("Алгебра — файлы ДЗ")
+        expect(teacher.locator("#status")).to_have_text("Сохранено")
+        lesson_id = teacher.url.split("/board/")[1].split("?")[0]
+
+        # Teacher creates homework from cabinet form: visible limits, dropzone, multi-file, partial error, replace & retry.
+        teacher.goto(url + "/teacher?section=homework")
+        teacher.get_by_role("button", name="Новое задание").click()
+        expect(teacher.locator("#homework-initial-limits")).to_contain_text("До 5 файлов")
+        expect(teacher.locator("#homework-initial-limits")).to_contain_text("10 МиБ")
+        expect(teacher.locator("#homework-target-student option:checked")).to_have_text("Анна (anna)")
+        expect(teacher.locator("#homework-target-board option:checked")).to_have_text("Прошлый урок")
+        teacher.locator("#homework-target-lesson").select_option(lesson_id)
+
+        task_text = "Десктопный цикл ДЗ"
+        teacher.get_by_label("Что сделать").fill(task_text)
+        due_str = (datetime.now() + timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M")
+        teacher.get_by_label("Срок сдачи по местному времени").fill(due_str)
+
+        pdf_v1 = synthetic_pdf("desktop-v1")
+        pdf_v2 = synthetic_pdf("desktop-v2-replaced")
+        pdf_extra = synthetic_pdf("desktop-extra")
+        pdf_retry = synthetic_pdf("desktop-retry")
+
+        # Drag-and-drop first PDF onto #homework-initial-drop.
+        teacher.evaluate(
+            """([b64, name]) => {
+                const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+                const dt = new DataTransfer();
+                dt.items.add(new File([bytes], name, { type: "application/pdf" }));
+                const drop = document.getElementById("homework-initial-drop");
+                drop.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+                drop.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+            }""",
+            [b64encode(pdf_v1).decode(), "Условие-v1.pdf"],
+        )
+        # Multi-select a corrupt PDF and a valid PDF via #homework-initial-file.
+        teacher.locator("#homework-initial-file").set_input_files([
+            {"name": "Битый.pdf", "mimeType": "application/pdf", "buffer": b"not-a-valid-pdf"},
+            {"name": "Приложение.pdf", "mimeType": "application/pdf", "buffer": pdf_extra},
+        ])
+        expect(teacher.locator("#homework-initial-queue li")).to_have_count(3)
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+
+        # Partial failure: valid files saved, corrupt file shows per-file error, typed text & targets preserved.
+        expect(teacher.locator("#homework-form")).to_be_visible()
+        expect(teacher.locator("#homework-text")).to_have_value(task_text)
+        expect(teacher.locator("#homework-form-uploaded")).to_contain_text("Условие-v1.pdf")
+        expect(teacher.locator("#homework-form-uploaded")).to_contain_text("Приложение.pdf")
+        bad_item = teacher.locator("#homework-initial-queue li").filter(has_text="Битый.pdf")
+        expect(bad_item.locator(".homework-upload-error")).to_be_visible()
+        bad_item.get_by_role("button", name="Убрать из очереди Битый.pdf").click()
+        expect(teacher.locator("#homework-initial-queue")).to_be_hidden()
+
+        # Direct «Заменить» on an uploaded teacher material inside #homework-form without losing typed text.
+        with teacher.expect_file_chooser() as rep_chooser:
+            teacher.locator("#homework-form-uploaded").get_by_role("button", name="Заменить Условие-v1.pdf").click()
+        rep_chooser.value.set_files({
+            "name": "Условие-v2.pdf", "mimeType": "application/pdf", "buffer": pdf_v2,
+        })
+        expect(teacher.locator("#homework-form-uploaded")).to_contain_text("Условие-v2.pdf")
+        expect(teacher.locator("#homework-form-uploaded")).not_to_contain_text("Условие-v1.pdf")
+        expect(teacher.locator("#homework-form-uploaded")).to_contain_text("Приложение.pdf")
+        expect(teacher.locator("#homework-text")).to_have_value(task_text)
+
+        # Transient network error on additional upload -> per-file retry succeeds without duplicating assignment/files.
+        teacher.route("**/api/students/homework/*/files/*?upload", lambda r: r.abort("failed"), times=1)
+        teacher.locator("#homework-initial-file").set_input_files({
+            "name": "Повтор.pdf", "mimeType": "application/pdf", "buffer": pdf_retry,
+        })
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+        retry_item = teacher.locator("#homework-initial-queue li").filter(has_text="Повтор.pdf")
+        expect(retry_item.locator(".homework-upload-error")).to_be_visible()
+        retry_item.get_by_role("button", name="Повторить загрузку Повтор.pdf").click()
+        expect(teacher.locator("#homework-form-uploaded")).to_contain_text("Повтор.pdf")
+        expect(teacher.locator("#homework-initial-queue")).to_be_hidden()
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+        expect(teacher.locator("#homework-dialog")).to_be_hidden()
+        expect(teacher.locator("#teacher-homework-list article").filter(has_text=task_text)).to_have_count(1)
+
+        # Student desktop login: download teacher PDF, upload 2 files, replace draft file without losing comment, submit.
+        student.goto(url + "/student")
+        student.locator("#student-login").get_by_label("Логин ученика").fill("anna")
+        student.get_by_label("Пароль ученика").fill(student_password)
+        student.get_by_role("button", name="Войти").click()
+        expect(student.get_by_role("heading", name="Анна", exact=True)).to_be_visible()
+        student.goto(url + "/student?section=homework")
+        s_row = student.locator("#portal-homework article").filter(has_text=task_text)
+        s_row.get_by_role("button", name="Открыть задание").click()
+        expect(student.locator("#homework-upload-help")).to_contain_text("До 5 документов")
+        with student.expect_download() as mat_dl:
+            student.locator("#homework-materials").get_by_role("link", name="Скачать Условие-v2.pdf").click()
+        assert mat_dl.value.path().read_bytes() == pdf_v2
+
+        draft_comment = "Черновик комментария ученика"
+        student.locator("#homework-answer").fill(draft_comment)
+        ans1_draft = synthetic_pdf("student-ans1-draft")
+        ans1_final = synthetic_pdf("student-ans1-final")
+        ans1_photo = homework_photo((48, 48), "PNG")
+        student.locator("#homework-file-picker").set_input_files([
+            {"name": "Ответ-черновик.pdf", "mimeType": "application/pdf", "buffer": ans1_draft},
+            {"name": "Лист-1.png", "mimeType": "image/png", "buffer": ans1_photo},
+        ])
+        expect(student.locator("#homework-response-files")).to_contain_text("Ответ-черновик.pdf")
+        expect(student.locator("#homework-response-files")).to_contain_text("Лист-1.png")
+        with student.expect_file_chooser() as s_rep:
+            student.locator("#homework-response-files").get_by_role("button", name="Заменить Ответ-черновик.pdf").click()
+        s_rep.value.set_files({
+            "name": "Ответ-финал.pdf", "mimeType": "application/pdf", "buffer": ans1_final,
+        })
+        expect(student.locator("#homework-response-files")).to_contain_text("Ответ-финал.pdf")
+        expect(student.locator("#homework-response-files")).not_to_contain_text("Ответ-черновик.pdf")
+        expect(student.locator("#homework-response-files")).to_contain_text("Лист-1.png")
+        expect(student.locator("#homework-answer")).to_have_value(draft_comment)
+
+        student.get_by_role("button", name="Сдать работу").click()
+        expect(student.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
+        expect(student.locator("#homework-attempts")).to_contain_text("Попытка 1")
+        student.locator("#homework-files-close").click()
+
+        # Teacher returns attempt 1 with revised deadline.
+        teacher.reload()
+        t_row = teacher.locator("#teacher-homework-list article").filter(has_text=task_text)
+        expect(t_row.locator(".homework-status-badge")).to_have_text("На проверке")
+        t_row.get_by_role("button", name="Открыть задание").click()
+        expect(teacher.locator("#homework-attempts")).to_contain_text("Попытка 1")
+        expect(teacher.locator("#homework-attempts")).to_contain_text("Ответ-финал.pdf")
+        expect(teacher.locator("#homework-attempts")).to_contain_text("Лист-1.png")
+        teacher.locator("#homework-review-text").fill("Уточните шаг 2")
+        revised_due = (datetime.now() + timedelta(hours=16)).strftime("%Y-%m-%dT%H:%M")
+        teacher.locator("#homework-revised-due").fill(revised_due)
+        teacher.locator("#homework-return").click()
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("На доработке")
+        teacher.locator("#homework-files-close").click()
+
+        # Student submits 2nd attempt.
+        student.reload()
+        s_row = student.locator("#portal-homework article").filter(has_text=task_text)
+        expect(s_row.locator(".homework-status-badge")).to_have_text("На доработке")
+        s_row.get_by_role("button", name="Открыть задание").click()
+        expect(student.locator("#homework-attempts")).to_contain_text("Уточните шаг 2")
+        student.locator("#homework-file-picker").set_input_files({
+            "name": "Ответ-2.pdf", "mimeType": "application/pdf", "buffer": synthetic_pdf("student-ans2"),
+        })
+        expect(student.locator("#homework-response-files")).to_contain_text("Ответ-2.pdf")
+        student.locator("#homework-answer").fill("Исправила шаг 2")
+        student.get_by_role("button", name="Сдать работу").click()
+        expect(student.locator("#homework-card-badges .homework-status-badge")).to_have_text("На проверке")
+        expect(student.locator("#homework-attempts .homework-attempt")).to_have_count(2)
+        expect(student.locator("#homework-attempts")).to_contain_text("Попытка 2")
+        student.locator("#homework-files-close").click()
+
+        # Teacher accepts 2nd attempt.
+        teacher.reload()
+        t_row = teacher.locator("#teacher-homework-list article").filter(has_text=task_text)
+        t_row.get_by_role("button", name="Открыть задание").click()
+        expect(teacher.locator("#homework-attempts .homework-attempt")).to_have_count(2)
+        expect(teacher.locator("#homework-attempts")).to_contain_text("Ответ-2.pdf")
+        teacher.locator("#homework-review-text").fill("Отлично")
+        teacher.locator("#homework-accept").click()
+        expect(teacher.locator("#homework-card-badges .homework-status-badge")).to_have_text("Принято")
+        teacher.locator("#homework-files-close").click()
+
+        # Reload persistence & lesson parity for both teacher and student.
+        teacher.reload()
+        expect(teacher.locator("#teacher-homework-list article").filter(has_text=task_text).locator(
+            ".homework-status-badge",
+        )).to_have_text("Принято")
+        teacher.goto(f"{url}/board/{lesson_id}?lesson=1")
+        expect(teacher.locator("#status")).to_have_text("Сохранено")
+        teacher.get_by_role("button", name="Домашнее задание", exact=True).click()
+        t_lesson_row = teacher.locator("#homework-list article").filter(has_text=task_text)
+        expect(t_lesson_row.locator(".homework-status-badge")).to_have_text("Принято")
+        t_lesson_row.get_by_role("button", name="Открыть задание").click()
+        expect(teacher.locator("#homework-materials")).to_contain_text("Условие-v2.pdf")
+        expect(teacher.locator("#homework-attempts .homework-attempt")).to_have_count(2)
+        teacher.locator("#homework-files-close").click()
+        teacher.locator("#homework-dialog").get_by_role("button", name="Закрыть", exact=True).click()
+
+        student.goto(f"{url}/student/board/{lesson_id}?lesson=1")
+        expect(student.locator("#status")).to_have_text("Сохранено")
+        student.get_by_role("button", name="Домашнее задание", exact=True).click()
+        s_lesson_row = student.locator("#homework-list article").filter(has_text=task_text)
+        expect(s_lesson_row.locator(".homework-status-badge")).to_have_text("Принято")
+        s_lesson_row.get_by_role("button", name="Открыть задание").click()
+        expect(student.locator("#homework-materials")).to_contain_text("Условие-v2.pdf")
+        expect(student.locator("#homework-attempts .homework-attempt")).to_have_count(2)
+        student.locator("#homework-files-close").click()
+        student.locator("#homework-dialog").get_by_role("button", name="Закрыть", exact=True).click()
+
+        run_homework_form_regressions(teacher, url, lesson_id)
+    finally:
+        teacher_ctx.close()
+        student_ctx.close()
+
+
+def run_homework_form_regressions(teacher, url, lesson_id):
+    teacher.goto(f"{url}/board/{lesson_id}?lesson=1")
+    expect(teacher.locator("#status")).to_have_text("Сохранено")
+    teacher.get_by_role("button", name="Домашнее задание", exact=True).click()
+    expect(teacher.locator("#homework-dialog")).to_be_visible()
+
+    due_str = (datetime.now() + timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M")
+
+    # Seed a text-only assignment on the board for editor-switch & file-only conversion checks.
+    other_text = "Текстовое задание для регрессий"
+    teacher.locator("#homework-new").click()
+    teacher.locator("#homework-text").fill(other_text)
+    teacher.locator("#homework-due").fill(due_str)
+    teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+    expect(teacher.locator("#homework-form")).to_be_hidden()
+    expect(teacher.locator("#homework-list article").filter(has_text=other_text)).to_have_count(1)
+
+    # Regression 1: Delaying the first queued PDF while clicking «Изменить» on another assignment
+    # must lock editor switching and keep both queued PDFs on the original assignment.
+    queued_text = "Задание с двумя PDF в очереди"
+    q_pdf1 = synthetic_pdf("queue-lock-1")
+    q_pdf2 = synthetic_pdf("queue-lock-2")
+    held = []
+
+    def hold_first_upload(route):
+        held.append(route)
+
+    teacher.route("**/api/boards/*/homework-with-file", hold_first_upload, times=1)
+    teacher.locator("#homework-new").click()
+    teacher.locator("#homework-text").fill(queued_text)
+    teacher.locator("#homework-due").fill(due_str)
+    teacher.locator("#homework-initial-file").set_input_files([
+        {"name": "Очередь-1.pdf", "mimeType": "application/pdf", "buffer": q_pdf1},
+        {"name": "Очередь-2.pdf", "mimeType": "application/pdf", "buffer": q_pdf2},
+    ])
+    teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+    for _ in range(100):
+        if held:
+            break
+        teacher.wait_for_timeout(50)
+    assert len(held) == 1, "Expected first upload to be intercepted"
+
+    other_row = teacher.locator("#homework-list article").filter(has_text=other_text)
+    other_edit = other_row.get_by_role("button", name="Изменить")
+    expect(other_edit).to_be_disabled()
+    expect(teacher.locator("#homework-new")).to_be_disabled()
+    expect(teacher.locator('#homework-dialog button[data-close="homework-dialog"]')).to_be_disabled()
+    other_edit.evaluate("btn => btn.click()")
+    expect(teacher.locator("#homework-text")).to_have_value(queued_text)
+
+    held[0].continue_()
+    expect(teacher.locator("#homework-form")).to_be_hidden()
+    queued_row = teacher.locator("#homework-list article").filter(has_text=queued_text)
+    expect(queued_row).to_have_count(1)
+    queued_row.get_by_role("button", name="Открыть задание").click()
+    expect(teacher.locator("#homework-materials")).to_contain_text("Очередь-1.pdf")
+    expect(teacher.locator("#homework-materials")).to_contain_text("Очередь-2.pdf")
+    teacher.locator("#homework-files-close").click()
+
+    other_row.get_by_role("button", name="Открыть задание").click()
+    expect(teacher.locator("#homework-materials")).to_contain_text("Файлов пока нет.")
+    teacher.locator("#homework-files-close").click()
+
+    # Regression 3: Text-only assignment can become file-only in a single atomic save.
+    file_only_pdf = synthetic_pdf("text-to-file-only")
+    other_row.get_by_role("button", name="Изменить").click()
+    expect(teacher.locator("#homework-text")).to_have_value(other_text)
+    teacher.locator("#homework-text").fill("")
+    teacher.locator("#homework-initial-file").set_input_files({
+        "name": "Только-файл.pdf", "mimeType": "application/pdf", "buffer": file_only_pdf,
+    })
+    teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+    expect(teacher.locator("#homework-error")).to_be_hidden()
+    expect(teacher.locator("#homework-form")).to_be_hidden()
+    expect(teacher.locator("#homework-list article").filter(has_text=other_text)).to_have_count(0)
+    converted_row = teacher.locator("#homework-list article").filter(has_text="Только-файл.pdf")
+    expect(converted_row).to_have_count(1)
+    converted_row.get_by_role("button", name="Открыть задание").click()
+    expect(teacher.locator("#homework-file-instructions")).to_be_hidden()
+    expect(teacher.locator("#homework-materials")).to_contain_text("Только-файл.pdf")
+    teacher.locator("#homework-files-close").click()
+
+    # Regression 2: At capacity (limit=1), a server-committed upload whose response is dropped
+    # reconciles against refreshed file IDs instead of failing the quota check indefinitely.
+    previous_limit = os.environ.get("DESK_HOMEWORK_MAX_DOCUMENTS")
+    os.environ["DESK_HOMEWORK_MAX_DOCUMENTS"] = "1"
+    try:
+        cap_text_a = "Лимит 1 — авто-сверка"
+        cap_text_b = "Лимит 1 — повтор после обрыва"
+        for label in (cap_text_a, cap_text_b):
+            teacher.locator("#homework-new").click()
+            teacher.locator("#homework-text").fill(label)
+            teacher.locator("#homework-due").fill(due_str)
+            teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+            expect(teacher.locator("#homework-form")).to_be_hidden()
+
+        def commit_and_drop(route):
+            response = route.fetch()
+            assert response.status in (200, 201), response.status
+            route.abort("failed")
+
+        # 2a: Server commits upload and drops response, immediate metadata refresh reconciles it.
+        row_a = teacher.locator("#homework-list article").filter(has_text=cap_text_a)
+        row_a.get_by_role("button", name="Изменить").click()
+        expect(teacher.locator("#homework-initial-limits")).to_contain_text("До 1 файлов")
+        teacher.route("**/api/students/homework/*/files/*?upload", commit_and_drop, times=1)
+        teacher.locator("#homework-initial-file").set_input_files({
+            "name": "Сверка-1.pdf", "mimeType": "application/pdf", "buffer": synthetic_pdf("cap-reconcile-a"),
+        })
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+        expect(teacher.locator("#homework-form")).to_be_hidden()
+        row_a.get_by_role("button", name="Открыть задание").click()
+        expect(teacher.locator("#homework-materials")).to_contain_text("Сверка-1.pdf")
+        teacher.locator("#homework-files-close").click()
+
+        # 2b: Server commits upload and drops response AND immediate refresh fails transiently ->
+        # clicking «Повторить» at capacity reconciles the committed file instead of failing quota.
+        row_b = teacher.locator("#homework-list article").filter(has_text=cap_text_b)
+        row_b.get_by_role("button", name="Изменить").click()
+        expect(teacher.locator("#homework-initial-limits")).to_contain_text("До 1 файлов")
+        teacher.route("**/api/students/homework/*/files/*?upload", commit_and_drop, times=1)
+        teacher.route("**/api/students/homework/*/files", lambda r: r.abort("failed"), times=1)
+        teacher.locator("#homework-initial-file").set_input_files({
+            "name": "Сверка-повтор.pdf", "mimeType": "application/pdf", "buffer": synthetic_pdf("cap-reconcile-b"),
+        })
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+        retry_row = teacher.locator("#homework-initial-queue li").filter(has_text="Сверка-повтор.pdf")
+        expect(retry_row.locator(".homework-upload-error")).to_be_visible()
+        retry_row.get_by_role("button", name="Повторить загрузку Сверка-повтор.pdf").click()
+        expect(teacher.locator("#homework-form-uploaded")).to_contain_text("Сверка-повтор.pdf")
+        expect(teacher.locator("#homework-initial-queue")).to_be_hidden()
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+        expect(teacher.locator("#homework-form")).to_be_hidden()
+
+        # 2c: Same reconciliation on atomic create (homework-with-file) at capacity.
+        cap_create_text = "Лимит 1 — создание с обрывом"
+        teacher.locator("#homework-new").click()
+        expect(teacher.locator("#homework-initial-limits")).to_contain_text("До 1 файлов")
+        teacher.locator("#homework-text").fill(cap_create_text)
+        teacher.locator("#homework-due").fill(due_str)
+        teacher.route("**/api/boards/*/homework-with-file", commit_and_drop, times=1)
+        teacher.locator("#homework-initial-file").set_input_files({
+            "name": "Создание-сверка.pdf", "mimeType": "application/pdf", "buffer": synthetic_pdf("cap-create"),
+        })
+        teacher.get_by_role("button", name="Сохранить задание", exact=True).click()
+        expect(teacher.locator("#homework-form")).to_be_hidden()
+        row_c = teacher.locator("#homework-list article").filter(has_text=cap_create_text)
+        expect(row_c).to_have_count(1)
+        row_c.get_by_role("button", name="Открыть задание").click()
+        expect(teacher.locator("#homework-materials")).to_contain_text("Создание-сверка.pdf")
+        teacher.locator("#homework-files-close").click()
+
+        # 2d: Same reconciliation in #homework-files-dialog at capacity.
+        row_b.get_by_role("button", name="Открыть задание").click()
+        teacher.locator("#homework-materials").get_by_role("button", name="Убрать Сверка-повтор.pdf").click()
+        expect(teacher.locator("#homework-materials")).to_contain_text("Файлов пока нет.")
+        teacher.route("**/api/students/homework/*/files/*?upload", commit_and_drop, times=1)
+        teacher.route("**/api/students/homework/*/files", lambda r: r.abort("failed"), times=1)
+        teacher.locator("#homework-file-picker").set_input_files({
+            "name": "Диалог-сверка.pdf", "mimeType": "application/pdf", "buffer": synthetic_pdf("cap-dialog"),
+        })
+        dlg_retry = teacher.locator("#homework-upload-queue li").filter(has_text="Диалог-сверка.pdf")
+        expect(dlg_retry.locator(".homework-upload-error")).to_be_visible()
+        dlg_retry.get_by_role("button", name="Повторить загрузку Диалог-сверка.pdf").click()
+        expect(teacher.locator("#homework-materials")).to_contain_text("Диалог-сверка.pdf")
+        expect(teacher.locator("#homework-upload-queue")).to_be_hidden()
+        teacher.locator("#homework-files-close").click()
+    finally:
+        if previous_limit is None:
+            os.environ.pop("DESK_HOMEWORK_MAX_DOCUMENTS", None)
+        else:
+            os.environ["DESK_HOMEWORK_MAX_DOCUMENTS"] = previous_limit
+    teacher.locator("#homework-dialog").get_by_role("button", name="Закрыть", exact=True).click()
 
 
 if __name__ == "__main__":

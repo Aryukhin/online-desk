@@ -2,12 +2,212 @@ import { uid } from "./canvas.js";
 import { renderPdf } from "./pdf-preview.js";
 
 const el = id => document.getElementById(id);
-const MAX_SIZE = 10 * 1024 * 1024;
-const MAX_DOCUMENTS = 5;
+export const DEFAULT_HOMEWORK_LIMITS = { maxFile: 10 * 1024 * 1024, maxDocuments: 5 };
 const PHOTO_MIMES = new Set(["image/jpeg", "image/png"]);
-const isPhoto = file => file.mime ? PHOTO_MIMES.has(file.mime) : /\.(?:jpe?g|png)$/i.test(file.name.trim());
+const ALLOWED_EXT = /\.(?:pdf|docx|jpe?g|png)$/i;
+export const isPhoto = file => file.mime ? PHOTO_MIMES.has(file.mime) : /\.(?:jpe?g|png)$/i.test((file.name || "").trim());
 const dueDateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 const attemptDateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
+
+export function normalizeLimits(raw) {
+  const maxFile = Number.isInteger(raw?.maxFile) && raw.maxFile > 0 ? raw.maxFile : DEFAULT_HOMEWORK_LIMITS.maxFile;
+  const maxDocuments = Number.isInteger(raw?.maxDocuments) && raw.maxDocuments > 0
+    ? raw.maxDocuments
+    : DEFAULT_HOMEWORK_LIMITS.maxDocuments;
+  return { maxFile, maxDocuments };
+}
+
+export function formatSizeLimit(bytes) {
+  if (bytes % (1024 * 1024) === 0) return (bytes / (1024 * 1024)) + " МиБ";
+  if (bytes % 1024 === 0) return (bytes / 1024) + " КиБ";
+  return bytes + " Б";
+}
+
+export function formatLimitsHint(limits, { student = false } = {}) {
+  const current = normalizeLimits(limits);
+  const sizeText = formatSizeLimit(current.maxFile);
+  if (student) {
+    return `Фото JPG и PNG без ограничения по количеству. До ${current.maxDocuments} документов PDF или DOCX. Каждый файл до ${sizeText}.`;
+  }
+  return `До ${current.maxDocuments} файлов, каждый до ${sizeText}. PDF, DOCX, JPG или PNG.`;
+}
+
+export function documentLimitError(student, maxDocuments) {
+  if (maxDocuments === 5) {
+    return student ? "Можно прикрепить до пяти документов." : "Можно прикрепить до пяти файлов.";
+  }
+  return student
+    ? `Можно прикрепить не более ${maxDocuments} документов.`
+    : `Можно прикрепить не более ${maxDocuments} файлов.`;
+}
+
+export function validateUploadFile(file, limits) {
+  const current = normalizeLimits(limits);
+  const name = (file?.name || "").trim();
+  if (!file || !name || !ALLOWED_EXT.test(name)) {
+    return "Выберите PDF, PNG, JPEG или DOCX.";
+  }
+  if (name.length > 200 || /[\x00-\x1f/\\]/.test(name)) {
+    return "Имя файла слишком длинное (до 200 символов) или содержит недопустимые символы.";
+  }
+  if (!file.size || file.size > current.maxFile) {
+    return `Размер файла должен быть от 1 байта до ${formatSizeLimit(current.maxFile)}.`;
+  }
+  return "";
+}
+
+export function bindDropzone(zone, onFiles, canDrop = () => true) {
+  zone.ondragover = event => {
+    event.preventDefault();
+    if (canDrop()) zone.classList.add("drag-over");
+  };
+  zone.ondragenter = event => {
+    event.preventDefault();
+    if (canDrop()) zone.classList.add("drag-over");
+  };
+  zone.ondragleave = event => {
+    if (!zone.contains(event.relatedTarget)) zone.classList.remove("drag-over");
+  };
+  zone.ondrop = event => {
+    event.preventDefault();
+    zone.classList.remove("drag-over");
+    if (!canDrop()) return;
+    if (event.dataTransfer?.files?.length) onFiles(event.dataTransfer.files);
+  };
+}
+
+export function uploadHomeworkFile(basePath, item, { attempt = null } = {}, progress = () => {}) {
+  const headers = { "X-Desk-File-Name": encodeURIComponent(item.file.name) };
+  if (attempt) headers["X-Desk-Attempt"] = attempt;
+  if (item.replaceId) headers["X-Desk-Replace"] = item.replaceId;
+  return upload(basePath + "/" + item.id + "?upload", item.file, headers, progress);
+}
+
+export function createUploadQueue({ list, onRetry, onRemove }) {
+  let items = [];
+
+  function render(disabled = false) {
+    list.hidden = !items.length;
+    list.replaceChildren(...items.map(item => {
+      const row = node("li");
+      row.className = "homework-upload-item";
+      row.dataset.status = item.status;
+      row.dataset.uploadId = item.id;
+
+      const head = node("div");
+      head.className = "homework-upload-head";
+      const label = item.replaceName ? `Замена «${item.replaceName}» → ${item.name}` : item.name;
+      const nameNode = node("span", label);
+      nameNode.className = "homework-upload-name";
+      const sizeText = item.size ? Math.max(1, Math.ceil(item.size / 1024)) + " КБ" : "0 Б";
+      head.append(nameNode, node("small", sizeText));
+      row.append(head);
+
+      if (item.status === "uploading" || item.status === "done") {
+        const meter = node("div");
+        meter.className = "homework-upload-progress";
+        const bar = node("progress");
+        bar.max = 100;
+        bar.value = item.status === "done" ? 100 : item.progress;
+        const pct = node("small", (item.status === "done" ? 100 : item.progress) + "%");
+        meter.append(bar, pct);
+        row.append(meter);
+      }
+
+      if (item.status === "error") {
+        const err = node("p", item.error || "Не удалось загрузить файл.");
+        err.className = "error homework-upload-error";
+        err.setAttribute("role", "alert");
+        row.append(err);
+      } else if (item.status === "pending") {
+        const stateText = node("small", "Ожидает загрузки");
+        stateText.className = "homework-upload-state";
+        row.append(stateText);
+      } else if (item.status === "uploading") {
+        const stateText = node("small", `Загрузка · ${item.progress}%`);
+        stateText.className = "homework-upload-state";
+        row.append(stateText);
+      } else if (item.status === "done") {
+        const stateText = node("small", "Загружен");
+        stateText.className = "homework-upload-state";
+        row.append(stateText);
+      }
+
+      const actions = node("div");
+      actions.className = "homework-upload-actions";
+      if (item.status === "error" && onRetry) {
+        const retry = button("Повторить", () => onRetry(item));
+        retry.className = "small";
+        retry.disabled = disabled;
+        retry.setAttribute("aria-label", "Повторить загрузку " + item.name);
+        actions.append(retry);
+      }
+      if (item.status !== "done" && onRemove) {
+        const remove = button("Убрать", () => onRemove(item));
+        remove.className = "small";
+        remove.disabled = disabled;
+        remove.setAttribute("aria-label", "Убрать из очереди " + item.name);
+        actions.append(remove);
+      }
+      if (actions.childNodes.length) row.append(actions);
+      return row;
+    }));
+  }
+
+  return {
+    enqueue(files, { replaceId = null, replaceName = "" } = {}) {
+      const created = [...files].map(file => ({
+        id: uid(),
+        file,
+        name: file.name,
+        size: file.size,
+        replaceId,
+        replaceName,
+        status: "pending",
+        progress: 0,
+        error: "",
+      }));
+      items.push(...created);
+      render(false);
+      return created;
+    },
+    remove(id) {
+      items = items.filter(item => item.id !== id);
+      render(false);
+    },
+    clearDone() {
+      items = items.filter(item => item.status !== "done");
+      render(false);
+    },
+    reconcile(uploadedFiles) {
+      const uploadedIds = new Set((uploadedFiles || []).map(file => file.id));
+      const reconciled = new Set();
+      for (const item of items) {
+        if (item.status !== "done" && uploadedIds.has(item.id)) {
+          item.status = "done";
+          item.progress = 100;
+          item.error = "";
+          reconciled.add(item.id);
+        }
+      }
+      return reconciled;
+    },
+    clear() {
+      items = [];
+      render(false);
+    },
+    hasErrors() {
+      return items.some(item => item.status === "error");
+    },
+    hasPending() {
+      return items.some(item => item.status === "pending" || item.status === "error");
+    },
+    getItems() {
+      return items;
+    },
+    render,
+  };
+}
 
 export const HOMEWORK_STATUSES = {
   assigned: "Назначено",
@@ -175,6 +375,8 @@ export function setupHomeworkFiles(api) {
   const dialog = el("homework-files-dialog");
   const picker = el("homework-file-picker");
   const drop = el("homework-file-drop");
+  const replacePicker = el("homework-replace-picker");
+  const queueList = el("homework-upload-queue");
   const photoPicker = el("homework-photo-picker");
   const addPhoto = el("homework-add-photo");
   const status = el("homework-file-status");
@@ -207,7 +409,13 @@ export function setupHomeworkFiles(api) {
   let busy;
   let updateParent;
   let changed;
-  let failedUploads;
+  let limits = DEFAULT_HOMEWORK_LIMITS;
+  let replaceTarget = null;
+  const queue = createUploadQueue({
+    list: queueList,
+    onRetry: item => processQueue([item], { isReplace: Boolean(item.replaceId) }),
+    onRemove: item => queue.remove(item.id),
+  });
 
   close.onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
@@ -220,6 +428,7 @@ export function setupHomeworkFiles(api) {
   function lock(locked) {
     busy = locked;
     for (const control of dialog.querySelectorAll("input, textarea, button, select")) control.disabled = locked;
+    queue.render(locked);
   }
 
   function setError(text) {
@@ -307,12 +516,20 @@ export function setupHomeworkFiles(api) {
       }
       row.append(download);
       if (editable) {
+        const replace = button("Заменить", () => {
+          if (busy) return;
+          replaceTarget = file;
+          replacePicker.value = "";
+          replacePicker.click();
+        });
+        replace.setAttribute("aria-label", "Заменить " + file.name);
         const remove = button("Убрать", () => run(async () => {
           await api(path + "/" + file.id + "?remove", {});
+          changed = true;
           await load();
         }));
         remove.setAttribute("aria-label", "Убрать " + file.name);
-        row.append(remove);
+        row.append(replace, remove);
       }
       return row;
     });
@@ -347,6 +564,7 @@ export function setupHomeworkFiles(api) {
   }
 
   function render() {
+    limits = normalizeLimits(state.limits);
     const active = state.attempts.find(attempt => attempt.status === "submitted");
     const savedDraft = state.attempts.find(attempt => attempt.status === "draft");
     if (savedDraft) draft = savedDraft.id;
@@ -360,12 +578,10 @@ export function setupHomeworkFiles(api) {
     const draftPdf = photoPdfButton(savedDraft);
     el("homework-response-export").replaceChildren(...(draftPdf ? [draftPdf] : []));
     el("homework-student-draft").hidden = send.hidden = !canAnswer;
-    drop.hidden = !canUpload || (!student && files.length >= MAX_DOCUMENTS);
+    drop.hidden = !canUpload || (!student && files.length >= limits.maxDocuments);
     addPhoto.hidden = !canAnswer;
     el("homework-upload-label").textContent = student ? "Прикрепить файлы к ответу" : "Прикрепить материалы";
-    el("homework-upload-help").textContent = student
-      ? "Фото JPG и PNG без ограничения по количеству. До 5 документов PDF или DOCX. Каждый файл до 10 МиБ."
-      : "До 5 файлов, каждый до 10 МиБ. PDF, DOCX, JPG или PNG.";
+    el("homework-upload-help").textContent = formatLimitsHint(limits, { student });
     const history = state.attempts.filter(item => item.status !== "draft");
     el("homework-attempt-history").hidden = !history.length;
     el("homework-attempts").replaceChildren(...history.map(item => {
@@ -373,6 +589,11 @@ export function setupHomeworkFiles(api) {
       article.className = "homework-attempt";
       const header = node("div");
       header.className = "homework-attempt-header";
+      if (Number.isInteger(item.version) && item.version > 0) {
+        const version = node("span", `Попытка ${item.version}`);
+        version.className = "homework-attempt-version";
+        header.append(version);
+      }
       const stamp = node("time", attemptDateFormat.format(item.submitted * 1000));
       stamp.dateTime = new Date(item.submitted * 1000).toISOString();
       header.append(statusBadge(item.status), stamp);
@@ -441,11 +662,22 @@ export function setupHomeworkFiles(api) {
     review.hidden = student || !state.editable || !active;
     accept.onclick = () => check(active, "accepted");
     revise.onclick = () => check(active, "returned");
+    if (busy) lock(true);
+  }
+
+  function currentFiles() {
+    return student ? state?.attempts.find(item => item.status === "draft")?.files || [] : state?.files || [];
   }
 
   async function load() {
     state = await api(path);
+    const reconciled = queue.reconcile(currentFiles());
+    if (reconciled.size) {
+      changed = true;
+      queue.clearDone();
+    }
     render();
+    return reconciled;
   }
 
   async function run(action) {
@@ -461,49 +693,130 @@ export function setupHomeworkFiles(api) {
     }
   }
 
+  function processQueue(itemsToRun, { isReplace = false } = {}) {
+    if (!itemsToRun.length || busy) return;
+    void run(async () => {
+      let succeeded = 0;
+      let failed = 0;
+      if (itemsToRun.some(item => item.status === "error")) {
+        try {
+          const preReconciled = await load();
+          for (const item of itemsToRun) {
+            if (preReconciled.has(item.id)) succeeded += 1;
+          }
+        } catch {
+          // Keep current state if refresh fails transiently.
+        }
+      }
+      const existing = currentFiles();
+      const localReconciled = queue.reconcile(existing);
+      if (localReconciled.size) {
+        changed = true;
+        queue.clearDone();
+        for (const item of itemsToRun) {
+          if (localReconciled.has(item.id)) succeeded += 1;
+        }
+      }
+      const countsAsDoc = file => (student ? !isPhoto(file) : true);
+      let docCount = existing.filter(countsAsDoc).length;
+      try {
+        for (const item of itemsToRun) {
+          if (item.status === "done") continue;
+          const validationError = validateUploadFile(item.file, limits);
+          if (validationError) {
+            item.status = "error";
+            item.error = validationError;
+            failed += 1;
+            queue.render(true);
+            continue;
+          }
+          const newCounts = countsAsDoc(item.file);
+          let oldCounts = false;
+          if (item.replaceId) {
+            const target = existing.find(entry => entry.id === item.replaceId);
+            oldCounts = target ? countsAsDoc(target) : !student;
+          }
+          const delta = (newCounts ? 1 : 0) - (oldCounts ? 1 : 0);
+          if (newCounts && docCount + delta > limits.maxDocuments) {
+            item.status = "error";
+            item.error = documentLimitError(student, limits.maxDocuments);
+            failed += 1;
+            queue.render(true);
+            continue;
+          }
+          item.status = "uploading";
+          item.progress = 0;
+          item.error = "";
+          queue.render(true);
+          try {
+            await uploadHomeworkFile(path, item, { attempt: student ? draft : null }, percent => {
+              item.progress = percent;
+              status.textContent = item.name + " · " + percent + "%";
+              queue.render(true);
+            });
+            item.status = "done";
+            item.progress = 100;
+            docCount += delta;
+            succeeded += 1;
+            changed = true;
+            queue.render(true);
+          } catch (uploadError) {
+            item.status = "error";
+            item.error = uploadError.status ? uploadError.message : (uploadError.message || "Не удалось загрузить файл.");
+            failed += 1;
+            queue.render(true);
+          }
+        }
+      } finally {
+        const reconciled = await load();
+        for (const item of itemsToRun) {
+          if (reconciled.has(item.id)) {
+            failed = Math.max(0, failed - 1);
+            succeeded += 1;
+          }
+        }
+        queue.clearDone();
+      }
+      if (!failed && succeeded) {
+        status.textContent = isReplace ? "Файл заменён." : "Файлы сохранены.";
+      } else if (failed && succeeded) {
+        status.textContent = "Часть файлов не загружена.";
+      } else {
+        status.textContent = "";
+      }
+    });
+  }
+
   function addFiles(items) {
     const selected = [...items];
     if (!selected.length || busy || drop.hidden) return;
-    void run(async () => {
-      const existing = student ? state.attempts.find(item => item.id === draft)?.files || [] : state.files;
-      const count = files => student ? files.filter(file => !isPhoto(file)).length : files.length;
-      if (count(existing) + count(selected) > MAX_DOCUMENTS) {
-        throw new Error(student ? "Можно прикрепить до пяти документов." : "Можно прикрепить до пяти файлов.");
-      }
-      if (selected.some(file => !file.size || file.size > MAX_SIZE)) throw new Error("Размер файла должен быть от 1 байта до 10 МиБ.");
-      try {
-        for (const file of selected) {
-          const key = [file.name, file.lastModified, file.size].join("\n");
-          const id = failedUploads.get(key) || uid();
-          failedUploads.set(key, id);
-          const headers = { "X-Desk-File-Name": encodeURIComponent(file.name) };
-          if (student) headers["X-Desk-Attempt"] = draft;
-          await upload(path + "/" + id + "?upload", file, headers,
-            percent => { status.textContent = file.name + " · " + percent + "%"; });
-          failedUploads.delete(key);
-          changed = true;
-        }
-        status.textContent = "Файлы сохранены.";
-      } finally {
-        await load();
-      }
-    });
+    const queued = queue.enqueue(selected);
+    processQueue(queued);
   }
 
   picker.onchange = () => {
     addFiles(picker.files);
     picker.value = "";
   };
+  replacePicker.onchange = () => {
+    const target = replaceTarget;
+    const file = replacePicker.files[0];
+    replaceTarget = null;
+    replacePicker.value = "";
+    if (!target || !file || busy) return;
+    const queued = queue.enqueue([file], { replaceId: target.id, replaceName: target.name });
+    processQueue(queued, { isReplace: true });
+  };
   addPhoto.onclick = () => photoPicker.click();
   photoPicker.onchange = () => {
     addFiles(photoPicker.files);
     photoPicker.value = "";
   };
-  drop.ondragover = event => event.preventDefault();
-  drop.ondrop = event => { event.preventDefault(); addFiles(event.dataTransfer.files); };
+  bindDropzone(drop, addFiles, () => !busy && !drop.hidden);
   send.onclick = () => run(async () => {
     await api(path + "?submit", { attempt: draft, comment: comment.value });
     comment.value = "";
+    queue.clear();
     await load();
     status.textContent = "Работа отправлена на проверку.";
     await syncParent();
@@ -617,7 +930,9 @@ export function setupHomeworkFiles(api) {
     updateParent = refresh;
     changed = false;
     state = null;
-    failedUploads = new Map();
+    limits = DEFAULT_HOMEWORK_LIMITS;
+    replaceTarget = null;
+    queue.clear();
     title.textContent = task.title || "Домашнее задание";
     renderHeaderBadges(homeworkStatus(task), task.due);
     statusToggle.hidden = true;

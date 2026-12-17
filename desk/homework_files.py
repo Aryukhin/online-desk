@@ -1,6 +1,7 @@
 """Private homework attachments and submission attempts."""
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -35,6 +36,41 @@ MIMES = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 STATUSES = ("assigned", "submitted", "returned", "accepted")
+
+
+def _env_limit(name, default, *, minimum=1):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    raw = raw.strip()
+    if raw.isascii() and raw.isdecimal():
+        value = int(raw)
+        if value >= minimum:
+            return value
+    return default
+
+
+def homework_limits():
+    return {
+        "max_file": _env_limit("DESK_HOMEWORK_MAX_FILE", MAX_FILE, minimum=1),
+        "max_documents": _env_limit("DESK_HOMEWORK_MAX_DOCUMENTS", MAX_DOCUMENTS, minimum=1),
+        "max_total": _env_limit("DESK_HOMEWORK_MAX_TOTAL", MAX_TOTAL, minimum=1),
+        "disk_reserve": _env_limit("DESK_HOMEWORK_DISK_RESERVE", DISK_RESERVE, minimum=0),
+    }
+
+
+def _format_size_limit(size_bytes):
+    if size_bytes % (1024 * 1024) == 0:
+        return f"{size_bytes // (1024 * 1024)} МиБ"
+    if size_bytes % 1024 == 0:
+        return f"{size_bytes // 1024} КиБ"
+    return f"{size_bytes} Б"
+
+
+def _document_limit_message(is_student, max_documents):
+    if max_documents == 5:
+        return "Прикрепите до пяти документов." if is_student else "Прикрепите до пяти файлов."
+    return f"Прикрепите не более {max_documents} документов." if is_student else f"Прикрепите не более {max_documents} файлов."
 
 
 def homework_status(completed, submission_status):
@@ -167,16 +203,18 @@ class FileDownload:
 
 def content_length(request):
     length = request.get("CONTENT_LENGTH", "")
-    require(length.isascii() and length.isdecimal() and len(length) < 9, "Укажите размер файла.")
+    require(length.isascii() and length.isdecimal() and len(length) <= 12, "Укажите размер файла.")
     return int(length)
 
 
-def read_prefixed_upload(request, content_type, missing_type_message, missing_data_message, invalid_data_message):
+def read_prefixed_upload(request, content_type, missing_type_message, missing_data_message, invalid_data_message,
+                         *, max_file=None):
     if request.get("CONTENT_TYPE", "").split(";")[0].strip() != content_type:
         raise ApiError(415, missing_type_message)
     length = content_length(request)
-    if length > MAX_FILE + MAX_METADATA + 4:
-        raise ApiError(413, "Файл превышает 10 МиБ.")
+    limit = MAX_FILE if max_file is None else max_file
+    if length > limit + MAX_METADATA + 4:
+        raise ApiError(413, f"Файл превышает {_format_size_limit(limit)}.")
     stream = request["wsgi.input"]
     require(length > 4, missing_data_message)
     # A big-endian metadata length and a JSON record precede the streamed file.
@@ -195,15 +233,17 @@ def read_prefixed_upload(request, content_type, missing_type_message, missing_da
 
 
 @contextmanager
-def receive_file(directory, stream, name, size):
+def receive_file(directory, stream, name, size, *, max_file=None, disk_reserve=None):
     if isinstance(name, str):
         name = name.strip()
     require(text_field(name, 200) and not any(ord(ch) < 32 or ch in "/\\" for ch in name)
             and PurePath(name).suffix.lower() in MIMES, "Выберите PDF, PNG, JPEG или DOCX.")
     require(size > 0, "Файл пуст или обрезан.")
-    if size > MAX_FILE:
-        raise ApiError(413, "Файл превышает 10 МиБ.")
-    if shutil.disk_usage(directory).free < DISK_RESERVE + 4 * size:
+    limit = MAX_FILE if max_file is None else max_file
+    if size > limit:
+        raise ApiError(413, f"Файл превышает {_format_size_limit(limit)}.")
+    reserve = DISK_RESERVE if disk_reserve is None else disk_reserve
+    if shutil.disk_usage(directory).free < reserve + 4 * size:
         raise ApiError(507, "На сервере недостаточно места для загрузки.")
     try:
         with tempfile.TemporaryFile(dir=directory) as content:
@@ -305,16 +345,23 @@ class HomeworkFiles:
                 (status, append_review(latest["review"], comment), due, latest["id"]),
             )
 
+    @staticmethod
+    def client_limits():
+        limits = homework_limits()
+        return {"maxFile": limits["max_file"], "maxDocuments": limits["max_documents"]}
+
     def metadata(self, db, row, teacher):
         task = row["id"]
         attempts = {item["id"]: {**dict(item), "files": []} for item in db.execute(
-            """SELECT id,submitted,comment,review,status FROM homework_attempts
-               WHERE homework=? AND (?=0 OR status!='draft') ORDER BY submitted,rowid""", (task, int(teacher)),
+            """SELECT id,submitted,comment,review,status,version FROM homework_attempts
+               WHERE homework=? AND (?=0 OR status!='draft')
+               ORDER BY CASE WHEN status='draft' THEN 1 ELSE 0 END, version, submitted, rowid""",
+            (task, int(teacher)),
         )}
         materials = []
-        for item in db.execute("""SELECT id,name,mime,size,attempt FROM homework_files
+        for item in db.execute("""SELECT id,name,mime,size,attempt,author,created FROM homework_files
                                   WHERE homework=? ORDER BY rowid""", (task,)):
-            meta = {key: item[key] for key in ("id", "name", "mime", "size")}
+            meta = {key: item[key] for key in ("id", "name", "mime", "size", "author", "created")}
             if item["attempt"] is None:
                 materials.append(meta)
             elif item["attempt"] in attempts:
@@ -332,6 +379,7 @@ class HomeworkFiles:
             "due": row["due"],
             "revision": row["revision"],
             "transitions": allowed_transitions(status, latest is not None) if (teacher and editable) else [],
+            "limits": self.client_limits(),
         }
 
     def download(self, request, teacher, task, attachment):
@@ -399,15 +447,25 @@ class HomeworkFiles:
         else:
             if db.execute("SELECT 1 FROM homework_attempts WHERE homework=? AND status='draft'", (task,)).fetchone():
                 raise ApiError(409, "Уже открыт черновик. Загрузите список файлов заново.")
-            db.execute("INSERT INTO homework_attempts (id,homework,updated) VALUES (?,?,?)", (attempt, task, now))
+            version = db.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM homework_attempts WHERE homework=?", (task,),
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO homework_attempts (id,homework,updated,version) VALUES (?,?,?,?)",
+                (attempt, task, now, version),
+            )
 
     @staticmethod
     def content_length(request):
         return content_length(request)
 
     @contextmanager
-    def receive_file(self, stream, name, size):
-        with receive_file(self.store.path.parent, stream, name, size) as uploaded:
+    def receive_file(self, stream, name, size, *, limits=None):
+        active = homework_limits() if limits is None else limits
+        with receive_file(
+            self.store.path.parent, stream, name, size,
+            max_file=active["max_file"], disk_reserve=active["disk_reserve"],
+        ) as uploaded:
             yield uploaded
 
     def upload(self, request, teacher, task, attachment):
@@ -417,24 +475,30 @@ class HomeworkFiles:
             raise ApiError(400, "Имя файла содержит недопустимые символы.") from None
         attempt = request.get("HTTP_X_DESK_ATTEMPT")
         require(attempt is None if teacher else is_uuid(attempt))
+        replace = request.get("HTTP_X_DESK_REPLACE")
+        if replace is not None:
+            require(is_uuid(replace) and replace != attachment, "Некорректный идентификатор заменяемого файла.")
         with self.store.connect() as db:
             self.task(db, request, teacher, task, editing=True)
 
+        limits = homework_limits()
         size = self.content_length(request)
-        with self.receive_file(request["wsgi.input"], name, size) as uploaded, self.store.connect() as db:
+        with self.receive_file(request["wsgi.input"], name, size, limits=limits) as uploaded, self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = self.task(db, request, teacher, task, editing=True)
-            return self.attach(db, row, attachment, attempt, uploaded)
+            return self.attach(db, row, attachment, attempt, uploaded, replace=replace, limits=limits)
 
     def save_assignment(self, request, board_id):
         with self.store.connect() as db:
             self.app.teacher(db, request)
+        limits = homework_limits()
         data, stream, file_size = read_prefixed_upload(
             request, ASSIGNMENT_CONTENT_TYPE, "Укажите данные задания и файл.",
             "Не удалось получить данные задания.", "Некорректные данные задания.",
+            max_file=limits["max_file"],
         )
         require(is_uuid(data.get("attachment")) and is_uuid(data.get("id")) and "action" not in data)
-        with self.receive_file(stream, data.get("filename"), file_size) as uploaded:
+        with self.receive_file(stream, data.get("filename"), file_size, limits=limits) as uploaded:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 board, _ = self.app.access(db, request, board_id)
@@ -442,40 +506,68 @@ class HomeworkFiles:
                 return self.school.homework(db, board, assigned, True, "POST", data,
                                             material=(data["attachment"], uploaded))
 
-    def attach(self, db, homework, attachment, attempt, uploaded):
+    def attach(self, db, homework, attachment, attempt, uploaded, replace=None, limits=None):
         task = homework["id"]
-        old = db.execute("SELECT id,homework,attempt,name,checksum,size FROM homework_files WHERE id=?",
-                         (attachment,)).fetchone()
+        active = homework_limits() if limits is None else limits
+        old = db.execute(
+            "SELECT id,homework,attempt,name,mime,size,checksum,author,created FROM homework_files WHERE id=?",
+            (attachment,),
+        ).fetchone()
         if old:
             if (old["homework"], old["attempt"], old["name"], old["checksum"]) == (
                 task, attempt, uploaded.name, uploaded.checksum,
             ):
-                return self.app.json({key: old[key] for key in ("id", "name", "size")})
+                if replace is not None and db.execute("SELECT 1 FROM homework_files WHERE id=?", (replace,)).fetchone():
+                    raise ApiError(409, "Идентификатор загрузки уже используется.")
+                return self.app.json({key: old[key] for key in ("id", "name", "mime", "size", "author", "created")})
             raise ApiError(409, "Идентификатор загрузки уже используется.")
         now = int(time.time())
         db.execute("DELETE FROM homework_attempts WHERE status='draft' AND updated<?", (now - DRAFT_AGE,))
         if attempt is not None:
             self.can_submit(db, homework)
             self.open_draft(db, task, attempt, now)
+        replaced = None
+        if replace is not None:
+            is_teacher = int(attempt is None)
+            replaced = db.execute(
+                """SELECT f.id, f.size, f.mime, f.attempt FROM homework_files f
+                   LEFT JOIN homework_attempts a ON a.id=f.attempt
+                   WHERE f.id=? AND f.homework=? AND (
+                       (? AND f.attempt IS NULL)
+                       OR (NOT ? AND f.attempt=? AND a.status='draft')
+                   )""",
+                (replace, task, is_teacher, is_teacher, attempt),
+            ).fetchone()
+            if replaced is None:
+                raise ApiError(404, "Заменяемый файл не найден.")
         if attempt is None or uploaded.mime not in PHOTO_MIMES:
+            exclude_sql = " AND id!=?" if replaced is not None else ""
+            exclude_param = (replaced["id"],) if replaced is not None else ()
             count = db.execute(
-                """SELECT count(*) FROM homework_files
-                   WHERE homework=? AND attempt IS ? AND (attempt IS NULL OR mime NOT IN (?,?))""",
-                (task, attempt, *PHOTO_MIMES),
+                f"""SELECT count(*) FROM homework_files
+                    WHERE homework=? AND attempt IS ? AND (attempt IS NULL OR mime NOT IN (?,?)){exclude_sql}""",
+                (task, attempt, *PHOTO_MIMES, *exclude_param),
             ).fetchone()[0]
-            if count >= MAX_DOCUMENTS:
-                limit = "Прикрепите до пяти документов." if attempt is not None else "Прикрепите до пяти файлов."
-                raise ApiError(409, limit)
+            if count >= active["max_documents"]:
+                raise ApiError(409, _document_limit_message(attempt is not None, active["max_documents"]))
         used = db.execute("SELECT COALESCE(SUM(size),0) FROM homework_files").fetchone()[0]
-        if used + uploaded.size > MAX_TOTAL:
+        replaced_size = replaced["size"] if replaced is not None else 0
+        if used - replaced_size + uploaded.size > active["max_total"]:
             raise ApiError(507, "Исчерпано место для вложений.")
+        author = "teacher" if attempt is None else "student"
         inserted = db.execute(
-            """INSERT INTO homework_files (id,homework,attempt,name,mime,size,checksum,data)
-               VALUES (?,?,?,?,?,?,?,zeroblob(?))""",
-            (attachment, task, attempt, uploaded.name, uploaded.mime, uploaded.size, uploaded.checksum, uploaded.size),
+            """INSERT INTO homework_files (id,homework,attempt,name,mime,size,checksum,author,created,data)
+               VALUES (?,?,?,?,?,?,?,?,?,zeroblob(?))""",
+            (attachment, task, attempt, uploaded.name, uploaded.mime, uploaded.size,
+             uploaded.checksum, author, now, uploaded.size),
         )
         write_blob(db, "homework_files", "data", inserted.lastrowid, uploaded.content)
-        return self.app.json({"id": attachment, "name": uploaded.name, "size": uploaded.size}, 201)
+        if replaced is not None:
+            db.execute("DELETE FROM homework_files WHERE id=?", (replaced["id"],))
+        return self.app.json({
+            "id": attachment, "name": uploaded.name, "mime": uploaded.mime,
+            "size": uploaded.size, "author": author, "created": now,
+        }, 201)
 
     def remove(self, request, teacher, task, attachment):
         self.app.body(request)
