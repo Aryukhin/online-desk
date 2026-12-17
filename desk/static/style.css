@@ -122,6 +122,8 @@ canvas[data-dragging] { cursor: grabbing; }
 .tool-row { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
 .tool-row button { display: flex; align-items: center; gap: 6px; justify-content: start; min-height: 36px; padding: 5px 6px; font-size: .83rem; border: 1px solid transparent; }
 .tool-row button span { text-align: center; min-width: 16px; font-size: 1rem; line-height: 1; }
+.tool-row .pin-action { grid-column: 1 / -1; justify-content: center; border-color: var(--line); }
+.tool-row .pin-action .pin-label { min-width: 0; font-size: inherit; line-height: inherit; }
 .tool-row button[aria-pressed="true"], .shape-row button[aria-pressed="true"], .grid-row button[aria-pressed="true"] {
   background: var(--tint); color: #1a45bb; border-color: #cad9ff;
 }

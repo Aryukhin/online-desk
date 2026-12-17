@@ -30,6 +30,7 @@ FOLLOW_WINDOW = 15
 PARTICIPANT_WINDOW = 60
 EVENT_BATCH = 200
 MAX_PREVIEWS_PER_ACTOR = 64
+RESUME_TOKEN = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 
 def number(value, lower=-1e7, upper=1e7):
@@ -49,7 +50,11 @@ def board_object(value, preview=False):
         else:
             require(isinstance(src, str) and len(src) <= 1_200_000 and IMAGE_SRC.fullmatch(src))
         keys = ("type", "x", "y", "w", "h", "asset" if asset is not None else "src")
-        return {key: value[key] for key in keys}
+        out = {key: value[key] for key in keys}
+        if "pinned" in value:
+            require(type(value["pinned"]) is bool)
+            out["pinned"] = value["pinned"]
+        return out
     require(kind in ("stroke", "shape") or (kind == "text" and not preview))
     color = value.get("color")
     require(isinstance(color, str) and re.fullmatch(r"#[a-fA-F0-9]{6}", color))
@@ -129,6 +134,9 @@ class App:
         self.departed = {}
         self.live_version = secrets.token_hex(8)
         self.live_seq = 0
+        self.resume_secret = secrets.token_bytes(32)
+        self.board_generations = {}
+        self.board_anchors = {}
         self.attempts = []
         self.login_lock = threading.Lock()
         self.on_board_change = None
@@ -360,6 +368,7 @@ class App:
                             del bucket[entry]
                     for member in family:
                         self.follows.pop(member, None)
+                    self.rotate_board_generation(*family)
                     self.live_seq += 1
                 elif action == "invite":
                     family = self.store.board_family(db, board["root"])
@@ -393,6 +402,7 @@ class App:
                     for pkey, preview_item in self.previews.items():
                         if pkey[0] == board_id and pkey[1] == live_actor:
                             preview_item["until"] = max(preview_item["until"], now + PREVIEW_WINDOW)
+                    self._sync_board_generation(db, board_id)
                 elif action == "presence":
                     role = "teacher" if actor.startswith("teacher:") else "guest"
                     if "cursor" in payload:
@@ -533,8 +543,48 @@ class App:
                         return self.json(result)
                 self.signal.wait(min(deadline - now, 0.8))
 
-    def committed_state(self, db, board_id, after):
-        head = db.execute("SELECT COALESCE(MAX(seq),0) FROM operations WHERE board=?", (board_id,)).fetchone()[0]
+    def rotate_board_generation(self, *board_ids):
+        for board_id in board_ids:
+            self.board_generations[board_id] = self.board_generations.get(board_id, 0) + 1
+            self.board_anchors.pop(board_id, None)
+
+    def _sync_board_generation(self, db, board_id):
+        first = db.execute("SELECT seq, id FROM operations WHERE board=? ORDER BY seq ASC LIMIT 1", (board_id,)).fetchone()
+        last = db.execute("SELECT seq, id FROM operations WHERE board=? ORDER BY seq DESC LIMIT 1", (board_id,)).fetchone()
+        curr = (first["seq"], first["id"], last["seq"], last["id"]) if first and last else None
+        prev = self.board_anchors.get(board_id)
+        if prev is not None:
+            if curr is None:
+                self.rotate_board_generation(board_id)
+            else:
+                prev_first_seq, prev_first_id, prev_last_seq, prev_last_id = prev
+                if (
+                    curr[0] != prev_first_seq
+                    or curr[1] != prev_first_id
+                    or curr[2] < prev_last_seq
+                    or (curr[2] == prev_last_seq and curr[3] != prev_last_id)
+                    or (curr[2] > prev_last_seq and self._cursor_origin(db, board_id, prev_last_seq) != prev_last_id)
+                ):
+                    self.rotate_board_generation(board_id)
+        if curr is not None:
+            self.board_anchors[board_id] = curr
+        return curr[2] if curr is not None else 0
+
+    def resume_token(self, board_id, cursor, origin):
+        generation = self.board_generations.get(board_id, 0)
+        payload = f"{self.live_version}:{board_id}:{generation}:{cursor}:{origin}".encode()
+        return hmac.new(self.resume_secret, payload, "sha256").hexdigest()
+
+    @staticmethod
+    def _cursor_origin(db, board_id, cursor):
+        if cursor == 0:
+            return ""
+        row = db.execute("SELECT id FROM operations WHERE board=? AND seq=?", (board_id, cursor)).fetchone()
+        return row["id"] if row else None
+
+    def committed_state(self, db, board_id, after, head=None):
+        if head is None:
+            head = db.execute("SELECT COALESCE(MAX(seq),0) FROM operations WHERE board=?", (board_id,)).fetchone()[0]
         if after is None or after > head:
             result = {"objects": self.store.snapshot(db, board_id), "cursor": head}
             saved_view = self.store.get_view(db, board_id)
@@ -601,15 +651,36 @@ class App:
             raise ApiError(408, "Соединение устарело.")
         self.connections[key] = now + PARTICIPANT_WINDOW
 
-    def socket_state(self, request, board_id, connection, after):
+    def socket_state(self, request, board_id, connection, after, resume=None, generation=None):
         with self.signal, self.store.connect() as db:
             db.execute("BEGIN")
             board, actor = self.access(db, request, board_id)
             if (board_id, actor, connection) not in self.connections:
                 raise ApiError(408, "Соединение устарело.")
-            state, head = self.committed_state(db, board_id, after)
+            head = self._sync_board_generation(db, board_id)
+            current_generation = self.board_generations.get(board_id, 0)
+            if after is not None:
+                if generation != current_generation:
+                    after = None
+            elif resume is not None:
+                requested_cursor, requested_token = resume
+                if (
+                    type(requested_cursor) is int
+                    and 0 <= requested_cursor <= head
+                    and type(requested_token) is str
+                    and RESUME_TOKEN.fullmatch(requested_token)
+                ):
+                    origin = self._cursor_origin(db, board_id, requested_cursor)
+                    if origin is not None and hmac.compare_digest(
+                        self.resume_token(board_id, requested_cursor, origin), requested_token,
+                    ):
+                        after = requested_cursor
+            state, head = self.committed_state(db, board_id, after, head=head)
+            cursor = state["cursor"]
+            origin = self._cursor_origin(db, board_id, cursor)
+            state["resume"] = self.resume_token(board_id, cursor, origin if origin is not None else "")
             state.update(self.live_state(db, board, actor, connection))
-            return state, state["cursor"] < head
+            return state, cursor < head, current_generation
 
     def socket_leave(self, board_id, actor, connection):
         with self.signal:

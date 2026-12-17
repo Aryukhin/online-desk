@@ -1,10 +1,11 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
 import desk.web
+from desk.__main__ import backup
 from desk.asgi import LiveBoard
 from desk.store import encode
 from tests.asgi_server import serve
@@ -38,25 +40,34 @@ class SocketTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.base = self.enterContext(serve(Path(temporary.name) / "desk.sqlite3", PASSWORD))
+        self.directory = Path(temporary.name)
+        self.database = self.directory / "desk.sqlite3"
+        self.base = self.enterContext(serve(self.database, PASSWORD))
         self.teacher = Client(self.base)
         self.teacher.call("/api/login", {"password": PASSWORD})
-        board = self.teacher.call("/api/boards", {"title": "Урок"})["id"]
-        self.path = "/api/boards/" + board
+        self.board = self.teacher.call("/api/boards", {"title": "Урок"})["id"]
+        self.path = "/api/boards/" + self.board
         self.invite = self.teacher.call(self.path + "/sync")["invite"]
         self.teacher.call(self.path + "/leave", {
             "role": "teacher", "client": self.teacher.actor, "connection": self.teacher.connection,
         })
 
     @contextmanager
-    def open(self, role="teacher", client=None, **options):
+    def open(self, role="teacher", client=None, path=None, invite=None, hello=None, base=None, **options):
         cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in client.cookies) if client else ""
+        target_base = base or self.base
+        target_path = path or self.path
+        target_invite = self.invite if invite is None else invite
         with connect(
-            self.base.replace("http://", "ws://", 1) + self.path + "/ws",
-            origin=self.base, additional_headers=options.pop("additional_headers", {"Cookie": cookies}), **options,
+            target_base.replace("http://", "ws://", 1) + target_path + "/ws",
+            origin=target_base, additional_headers=options.pop("additional_headers", {"Cookie": cookies}), **options,
         ) as ws:
-            send(ws, "hello", client=client.actor if client else identity(), role=role,
-                 **({"invite": self.invite} if role == "guest" else {}))
+            payload = dict(client=client.actor if client else identity(), role=role)
+            if role == "guest":
+                payload["invite"] = target_invite
+            if hello:
+                payload.update(hello)
+            send(ws, "hello", **payload)
             yield ws
 
     def test_authentication_with_multiple_cookie_headers(self):
@@ -367,3 +378,309 @@ class SocketTests(unittest.TestCase):
                 send(teacher, "preview", data={"id": orphan, "item": {**stroke(), "points": [[10, 70], [30, 70]]}})
                 state(guest, lambda f: any(p["id"] == orphan for p in f["preview"]["replace"]))
                 state(guest, lambda f: orphan in f["preview"]["remove"])
+
+    def test_delta_resume_zero_empty_paginated_live_and_replay(self):
+        box = {"left": 10, "top": 20, "right": 510, "bottom": 420}
+        self.teacher.call(self.path + "/presence", {"save_view": box})
+
+        # Initial snapshot at cursor 0 returns resume metadata.
+        with self.open(client=self.teacher) as ws:
+            initial = state(ws)["state"]
+            self.assertEqual(initial["objects"], [])
+            self.assertEqual(initial["cursor"], 0)
+            self.assertEqual(initial["view"], box)
+            token0 = initial["resume"]
+            self.assertIsInstance(token0, str)
+            self.assertTrue(token0)
+
+        # Resume at cursor 0 when board is still at head returns empty events without objects/view.
+        with self.open(client=self.teacher, hello={"cursor": 0, "resume": token0}) as ws:
+            resumed = state(ws)["state"]
+            self.assertNotIn("objects", resumed)
+            self.assertNotIn("view", resumed)
+            self.assertEqual(resumed["events"], [])
+            self.assertEqual(resumed["cursor"], 0)
+            self.assertEqual(resumed["resume"], token0)
+
+        # Apply 2 ops while disconnected, then resume from 0 -> receives only events.
+        op1 = put(stroke("#275fe5"))
+        op2 = put(stroke("#14795c"))
+        self.assertEqual(self.teacher.call(self.path + "/operation", op1)["status"], "applied")
+        self.assertEqual(self.teacher.call(self.path + "/operation", op2)["status"], "applied")
+        with self.open(client=self.teacher, hello={"cursor": 0, "resume": token0}) as ws:
+            delta = state(ws)["state"]
+            self.assertNotIn("objects", delta)
+            self.assertNotIn("view", delta)
+            self.assertEqual([ev["id"] for ev in delta["events"]], [op1["id"], op2["id"]])
+            cursor2, token2 = delta["cursor"], delta["resume"]
+            self.assertGreater(cursor2, 0)
+            self.assertNotEqual(token2, token0)
+
+        # Presence updates do not invalidate resume token; live preview/cursor/laser/follow/invite arrive on delta resume.
+        follow_id = identity()
+        preview_id = identity()
+        preview_item = {**stroke("#c53947"), "points": [[5, 6], [15, 16]]}
+        with self.open(client=self.teacher) as active_teacher:
+            state(active_teacher)
+            send(active_teacher, "preview", data={"id": preview_id, "item": preview_item})
+            send(active_teacher, "presence", data={
+                "cursor": [40, 50],
+                "laser": [[40, 50], [60, 70]],
+                "follow": {"id": follow_id, **box},
+            })
+            # Guest reconnects at head and receives empty events + live state.
+            with self.open("guest", hello={"cursor": cursor2, "resume": token2}) as guest:
+                frame = state(guest)
+                self.assertNotIn("objects", frame["state"])
+                self.assertNotIn("view", frame["state"])
+                self.assertEqual(frame["state"]["events"], [])
+                self.assertEqual(frame["state"]["participants"], 2)
+                self.assertEqual(frame["preview"]["replace"], [{"id": preview_id, "value": preview_item}])
+                self.assertEqual(frame["state"]["cursors"][0]["point"], [40, 50])
+                self.assertEqual(frame["state"]["lasers"], [{"role": "teacher", "points": [[40, 50], [60, 70]]}])
+                self.assertEqual(frame["state"]["follow"], {"id": follow_id, **box})
+                self.assertNotIn("invite", frame["state"])
+            # Teacher reconnects at head and receives invite alongside empty events.
+            with self.open(client=self.teacher, hello={"cursor": cursor2, "resume": token2}) as teacher2:
+                tstate = state(teacher2)["state"]
+                self.assertNotIn("objects", tstate)
+                self.assertEqual(tstate["events"], [])
+                self.assertEqual(tstate["invite"], self.invite)
+
+        # Paginated catch-up emits fresh resume tokens per page and never sends objects.
+        ops = [put(stroke()) for _ in range(5)]
+        for op in ops:
+            self.assertEqual(self.teacher.call(self.path + "/operation", op)["status"], "applied")
+        with patch("desk.web.EVENT_BATCH", 2), self.open(client=self.teacher, hello={"cursor": cursor2, "resume": token2}) as ws:
+            page1 = state(ws)["state"]
+            page2 = state(ws)["state"]
+            page3 = state(ws)["state"]
+            for page in (page1, page2, page3):
+                self.assertNotIn("objects", page)
+                self.assertNotIn("view", page)
+            self.assertEqual([len(p["events"]) for p in (page1, page2, page3)], [2, 2, 1])
+            self.assertEqual(
+                [ev["id"] for p in (page1, page2, page3) for ev in p["events"]],
+                [op["id"] for op in ops],
+            )
+            self.assertLess(page1["cursor"], page2["cursor"])
+            self.assertLess(page2["cursor"], page3["cursor"])
+            self.assertEqual(len({page1["resume"], page2["resume"], page3["resume"]}), 3)
+
+        # Page 1's resume metadata can itself resume the remaining pages without a snapshot.
+        with patch("desk.web.EVENT_BATCH", 2), self.open(client=self.teacher, hello={"cursor": page1["cursor"], "resume": page1["resume"]}) as ws:
+            rem1 = state(ws)["state"]
+            rem2 = state(ws)["state"]
+            self.assertNotIn("objects", rem1)
+            self.assertNotIn("objects", rem2)
+            self.assertEqual([ev["id"] for ev in rem1["events"] + rem2["events"]], [op["id"] for op in ops[2:]])
+
+        # Idempotent replay after delta reconnect preserves original ack without duplicating objects.
+        with self.open(client=self.teacher, hello={"cursor": page2["cursor"], "resume": page2["resume"]}) as ws:
+            tail = state(ws)["state"]
+            self.assertNotIn("objects", tail)
+            self.assertEqual([ev["id"] for ev in tail["events"]], [ops[-1]["id"]])
+            send(ws, "operation", data=ops[-1], client=self.teacher.actor, reply=identity())
+            ack = receive(ws, lambda f: f["type"] == "ack")["result"]
+            self.assertEqual(ack["id"], ops[-1]["id"])
+            self.assertEqual(ack["status"], "applied")
+            self.assertEqual(len(self.teacher.call(self.path + "/sync")["objects"]), 7)
+
+    def test_delta_resume_fallbacks_reset_delete_and_restore(self):
+        box = {"left": 0, "top": 0, "right": 640, "bottom": 480}
+        self.teacher.call(self.path + "/presence", {"save_view": box})
+        with self.open(client=self.teacher) as ws:
+            zero_state = state(ws)["state"]
+            token0 = zero_state["resume"]
+        op1 = put(stroke("#275fe5"))
+        op2 = put(stroke("#c53947"))
+        self.assertEqual(self.teacher.call(self.path + "/operation", op1)["status"], "applied")
+        self.assertEqual(self.teacher.call(self.path + "/operation", op2)["status"], "applied")
+        with self.open(client=self.teacher) as ws:
+            snap = state(ws)["state"]
+            cursor2, token2 = snap["cursor"], snap["resume"]
+
+        # Foreign board token must fall back to full snapshot.
+        other_board = self.teacher.call("/api/boards", {"title": "Чужая"})["id"]
+        other_path = "/api/boards/" + other_board
+        self.assertEqual(self.teacher.call(other_path + "/operation", put(stroke()))["status"], "applied")
+        with self.open(client=self.teacher, path=other_path) as ws:
+            other_snap = state(ws)["state"]
+
+        invalid_hellos = [
+            {"cursor": cursor2},
+            {"resume": token2},
+            {"cursor": True, "resume": token2},
+            {"cursor": False, "resume": token0},
+            {"cursor": -1, "resume": token0},
+            {"cursor": str(cursor2), "resume": token2},
+            {"cursor": cursor2 + 0.5, "resume": token2},
+            {"cursor": None, "resume": token2},
+            {"cursor": cursor2, "resume": ""},
+            {"cursor": cursor2, "resume": "wrong-token"},
+            {"cursor": cursor2, "resume": "токен-не-ascii"},
+            {"cursor": cursor2, "resume": "а" * 64},
+            {"cursor": cursor2, "resume": token2.upper()},
+            {"cursor": cursor2, "resume": 12345},
+            {"cursor": cursor2 + 1, "resume": token2},
+            {"cursor": other_snap["cursor"], "resume": other_snap["resume"]},
+        ]
+        for bad_hello in invalid_hellos:
+            with self.subTest(bad_hello=bad_hello), self.open(client=self.teacher, hello=bad_hello) as ws:
+                fallback = state(ws)["state"]
+                self.assertIn("objects", fallback)
+                self.assertEqual(len(fallback["objects"]), 2)
+                self.assertEqual(fallback["view"], box)
+                self.assertNotIn("events", fallback)
+
+        # Resetting board history and objects to empty must invalidate the pre-reset cursor-0 token.
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM operations WHERE board=?", (self.board,))
+            db.execute("DELETE FROM objects WHERE board=?", (self.board,))
+        with self.open(client=self.teacher, hello={"cursor": 0, "resume": token0}) as ws:
+            empty_reset = state(ws)["state"]
+            self.assertIn("objects", empty_reset)
+            self.assertEqual(empty_reset["objects"], [])
+            self.assertEqual(empty_reset["view"], box)
+            self.assertNotIn("events", empty_reset)
+            reset_token0 = empty_reset["resume"]
+            self.assertNotEqual(reset_token0, token0)
+        with self.open(client=self.teacher, hello={"cursor": 0, "resume": reset_token0}) as ws:
+            resumed_empty = state(ws)["state"]
+            self.assertNotIn("objects", resumed_empty)
+            self.assertEqual(resumed_empty["events"], [])
+
+        # Reused sequence numbers after board reset must be detected (for both cursor 0 and non-zero cursors).
+        op3 = put(stroke("#275fe5"))
+        op4 = put(stroke("#c53947"))
+        self.assertEqual(self.teacher.call(self.path + "/operation", op3)["status"], "applied")
+        self.assertEqual(self.teacher.call(self.path + "/operation", op4)["status"], "applied")
+        with self.open(client=self.teacher) as ws:
+            snap2 = state(ws)["state"]
+            cursor4, token4 = snap2["cursor"], snap2["resume"]
+        replacement = put(stroke("#14795c"))
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM operations WHERE board=?", (self.board,))
+            db.execute("DELETE FROM objects WHERE board=?", (self.board,))
+            db.execute(
+                "INSERT INTO operations (seq,board,id,actor,kind,status,target,after) VALUES (?,?,?,?,?,?,?,?)",
+                (cursor4, self.board, replacement["id"], "teacher:" + self.teacher.actor, "put", "applied",
+                 replacement["object"], encode({"id": replacement["object"], "revision": replacement["id"],
+                                                "source": replacement["id"], "position": cursor4, "value": replacement["value"]})),
+            )
+            db.execute(
+                "INSERT INTO objects (board,id,revision,source,position,value) VALUES (?,?,?,?,?,?)",
+                (self.board, replacement["object"], replacement["id"], replacement["id"], cursor4, encode(replacement["value"])),
+            )
+        for stale_hello in ({"cursor": 0, "resume": reset_token0}, {"cursor": cursor4, "resume": token4}):
+            with self.subTest(stale_hello=stale_hello), self.open(client=self.teacher, hello=stale_hello) as ws:
+                reset_state = state(ws)["state"]
+                self.assertIn("objects", reset_state)
+                self.assertEqual([obj["id"] for obj in reset_state["objects"]], [replacement["object"]])
+                self.assertEqual(reset_state["view"], box)
+                self.assertNotIn("events", reset_state)
+                fresh_cursor, fresh_token = reset_state["cursor"], reset_state["resume"]
+
+        # Backup + restore into a new server instance invalidates previous resume tokens (new live_version).
+        restored_db = self.directory / "restored.sqlite3"
+        backup(self.database, restored_db)
+        with serve(restored_db, PASSWORD) as restored_base:
+            restored_teacher = Client(restored_base)
+            restored_teacher.call("/api/login", {"password": PASSWORD})
+            with self.open(client=restored_teacher, base=restored_base, hello={"cursor": fresh_cursor, "resume": fresh_token}) as ws:
+                restored_state = state(ws)["state"]
+                self.assertIn("objects", restored_state)
+                self.assertEqual([obj["id"] for obj in restored_state["objects"]], [replacement["object"]])
+                self.assertEqual(restored_state["view"], box)
+
+        # Deleted board retains access errors (404 teacher / 403 guest); recreating with same ID rotates generation.
+        ephemeral_id = self.teacher.call("/api/boards", {"title": "Удаляемая"})["id"]
+        ephemeral_path = "/api/boards/" + ephemeral_id
+        with self.open(client=self.teacher, path=ephemeral_path) as ws:
+            ephemeral_state = state(ws)["state"]
+            ephemeral_invite = ephemeral_state["invite"]
+            ephemeral_token0 = ephemeral_state["resume"]
+        with self.open(client=self.teacher, path=ephemeral_path, hello={"cursor": 0, "resume": ephemeral_token0}) as ws:
+            self.assertNotIn("objects", state(ws)["state"])
+        self.teacher.call(ephemeral_path + "/delete", {})
+        with self.open(client=self.teacher, path=ephemeral_path, hello={"cursor": 0, "resume": ephemeral_token0}) as ws:
+            self.assertEqual(receive(ws, lambda f: f["type"] == "error")["status"], 404)
+        with self.open("guest", invite=ephemeral_invite, path=ephemeral_path, hello={"cursor": 0, "resume": ephemeral_token0}) as ws:
+            self.assertEqual(receive(ws, lambda f: f["type"] == "error")["status"], 403)
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO boards VALUES (?,?,?,?)", (ephemeral_id, "Пересозданная", ephemeral_invite, int(time.time() * 1000)))
+        with self.open(client=self.teacher, path=ephemeral_path, hello={"cursor": 0, "resume": ephemeral_token0}) as ws:
+            recreated = state(ws)["state"]
+            self.assertIn("objects", recreated)
+            self.assertEqual(recreated["objects"], [])
+            self.assertNotIn("events", recreated)
+
+    def test_open_socket_forces_snapshot_after_reset_reusing_sequence(self):
+        box = {"left": 10, "top": 20, "right": 510, "bottom": 320}
+        self.teacher.call(self.path + "/presence", {"save_view": box})
+        initial_op = put(stroke("#275fe5"))
+        self.assertEqual(self.teacher.call(self.path + "/operation", initial_op)["status"], "applied")
+
+        def replace_with_same_seq(seq, replacement):
+            with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("DELETE FROM operations WHERE board=?", (self.board,))
+                db.execute("DELETE FROM objects WHERE board=?", (self.board,))
+                db.execute(
+                    "INSERT INTO operations (seq,board,id,actor,kind,status,target,after) VALUES (?,?,?,?,?,?,?,?)",
+                    (seq, self.board, replacement["id"], "teacher:" + self.teacher.actor, "put", "applied",
+                     replacement["object"], encode({"id": replacement["object"], "revision": replacement["id"],
+                                                    "source": replacement["id"], "position": seq, "value": replacement["value"]})),
+                )
+                db.execute(
+                    "INSERT INTO objects (board,id,revision,source,position,value) VALUES (?,?,?,?,?,?)",
+                    (self.board, replacement["object"], replacement["id"], replacement["id"], seq, encode(replacement["value"])),
+                )
+
+        with self.open(client=self.teacher) as ws:
+            opened = state(ws)["state"]
+            seq = opened["cursor"]
+            stale_token = opened["resume"]
+            self.assertEqual([obj["id"] for obj in opened["objects"]], [initial_op["object"]])
+
+            # Case 1: The open socket itself is the first to publish after a reset reusing seq.
+            replacement_1 = put(stroke("#14795c"))
+            replace_with_same_seq(seq, replacement_1)
+            self.teacher.call(self.path + "/grid", {"grid": "dots"})
+            forced_1 = state(ws)["state"]
+            self.assertIn("objects", forced_1)
+            self.assertNotIn("events", forced_1)
+            self.assertEqual([obj["id"] for obj in forced_1["objects"]], [replacement_1["object"]])
+            self.assertEqual(forced_1["view"], box)
+            self.assertEqual(forced_1["cursor"], seq)
+            self.assertNotEqual(forced_1["resume"], stale_token)
+            token_1 = forced_1["resume"]
+
+            # Case 2: Another socket observes the reset and rotates generation before the open socket publishes.
+            replacement_2 = put(stroke("#c53947"))
+            replace_with_same_seq(seq, replacement_2)
+            with self.open(client=self.teacher) as second:
+                second_state = state(second)["state"]
+                self.assertIn("objects", second_state)
+                self.assertEqual([obj["id"] for obj in second_state["objects"]], [replacement_2["object"]])
+                forced_2 = state(ws)["state"]
+                self.assertIn("objects", forced_2)
+                self.assertNotIn("events", forced_2)
+                self.assertEqual([obj["id"] for obj in forced_2["objects"]], [replacement_2["object"]])
+                self.assertEqual(forced_2["view"], box)
+                self.assertEqual(forced_2["cursor"], seq)
+                self.assertNotEqual(forced_2["resume"], token_1)
+                fresh_token = forced_2["resume"]
+
+        # Reconnecting with pre-reset tokens falls back to a full snapshot; fresh post-snapshot token resumes via delta.
+        for old_token in (stale_token, token_1):
+            with self.subTest(old_token=old_token), self.open(client=self.teacher, hello={"cursor": seq, "resume": old_token}) as ws:
+                fallback = state(ws)["state"]
+                self.assertIn("objects", fallback)
+                self.assertEqual([obj["id"] for obj in fallback["objects"]], [replacement_2["object"]])
+                self.assertEqual(fallback["view"], box)
+        with self.open(client=self.teacher, hello={"cursor": seq, "resume": fresh_token}) as ws:
+            resumed = state(ws)["state"]
+            self.assertNotIn("objects", resumed)
+            self.assertEqual(resumed["events"], [])
+            self.assertEqual(resumed["cursor"], seq)

@@ -49,6 +49,10 @@ function lineHeight(size = DEFAULT_FONT_SIZE) {
   return Math.round(size * 1.35);
 }
 
+function isPinnedImage(value) {
+  return value?.type === "image" && value.pinned === true;
+}
+
 export class BoardCanvas {
   constructor(canvas, callbacks) {
     this.canvas = canvas;
@@ -133,14 +137,31 @@ export class BoardCanvas {
     this.updateCursors(cursors);
     this.lasers = lasers;
     if (changed) {
-      let selectionChanged = false;
+      if (this.drag?.kind === "resize" && isPinnedImage(objects.get(this.drag.id)?.value)) {
+        this.abort();
+      } else if (this.drag?.kind === "move") {
+        const items = this.drag.items.filter((item) => !isPinnedImage(objects.get(item.id)?.value));
+        if (!items.length) {
+          this.abort();
+        } else if (items.length !== this.drag.items.length) {
+          this.drag.items = items;
+          this.drag.ids = new Set(items.map((item) => item.id));
+        }
+      }
+      const hadSelection = this.selection.size > 0;
       for (const id of this.selection) {
         if (!objects.has(id)) {
           this.selection.delete(id);
-          selectionChanged = true;
         }
       }
-      if (selectionChanged) this.emitSelection();
+      if (this.selection.size > 1) {
+        for (const id of this.selection) {
+          if (isPinnedImage(objects.get(id)?.value)) {
+            this.selection.delete(id);
+          }
+        }
+      }
+      if (hadSelection) this.emitSelection();
     }
     this.drawSoon(changed);
   }
@@ -463,16 +484,16 @@ export class BoardCanvas {
   drawScene(ctx, padded) {
     const movingIds = this.drag?.kind === "move" ? this.drag.ids : null;
     const erasedIds = this.drag?.kind === "eraser" ? this.drag.erased : null;
-    for (const { id, value } of this.objects.values()) {
+    const paintItem = (id, value) => {
       const isErased = erasedIds?.has(id);
       if (this.drag?.kind === "endpoint" && this.drag.id === id) {
-        if (!boxesIntersect(padded, this.bounds(this.drag.value))) continue;
+        if (!boxesIntersect(padded, this.bounds(this.drag.value))) return;
         this.paint(ctx, this.drag.value);
         this.selectionBox(ctx, this.drag.value, true);
       } else if (movingIds?.has(id)) {
         const [dx, dy] = this.drag.delta;
         const [l, t, r, b] = this.bounds(value);
-        if (!boxesIntersect(padded, [l + dx, t + dy, r + dx, b + dy])) continue;
+        if (!boxesIntersect(padded, [l + dx, t + dy, r + dx, b + dy])) return;
         ctx.save();
         ctx.translate(dx, dy);
         this.paint(ctx, value);
@@ -480,7 +501,7 @@ export class BoardCanvas {
         ctx.restore();
       } else if (this.drag?.kind === "resize" && this.drag.id === id) {
         const previewVal = { ...value, w: this.drag.w, h: this.drag.h };
-        if (!boxesIntersect(padded, this.bounds(previewVal))) continue;
+        if (!boxesIntersect(padded, this.bounds(previewVal))) return;
         this.paint(ctx, previewVal);
         this.selectionBox(ctx, previewVal, true);
       } else if (boxesIntersect(padded, this.bounds(value))) {
@@ -496,6 +517,12 @@ export class BoardCanvas {
           }
         }
       }
+    };
+    for (const { id, value } of this.objects.values()) {
+      if (isPinnedImage(value)) paintItem(id, value);
+    }
+    for (const { id, value } of this.objects.values()) {
+      if (!isPinnedImage(value)) paintItem(id, value);
     }
   }
 
@@ -507,7 +534,10 @@ export class BoardCanvas {
     if (this.drag?.kind === "stroke" || this.drag?.kind === "shape") {
       this.paint(ctx, this.drag.value);
     }
-    if (this.drag?.kind === "marquee") {
+    if (this.drag?.kind === "marquee" && (
+      Math.abs(this.drag.current[0] - this.drag.start[0]) * scale >= 4 ||
+      Math.abs(this.drag.current[1] - this.drag.start[1]) * scale >= 4
+    )) {
       this.paintMarquee(ctx, this.drag.start, this.drag.current);
     }
     if (this.drag?.kind === "eraser" && this.drag.current) {
@@ -565,6 +595,12 @@ export class BoardCanvas {
       Math.max(2, (r - l) * scale), Math.max(2, (b - t) * scale)];
     ctx.clearRect(0, 0, width, height);
     for (const { value } of this.objects.values()) {
+      if (!isPinnedImage(value)) continue;
+      ctx.fillStyle = "#8fafd9";
+      ctx.fillRect(...rectangle(this.bounds(value)));
+    }
+    for (const { value } of this.objects.values()) {
+      if (isPinnedImage(value)) continue;
       ctx.fillStyle = value.type === "image" ? "#8fafd9" : (value.color || "#345275");
       ctx.fillRect(...rectangle(this.bounds(value)));
     }
@@ -854,12 +890,13 @@ export class BoardCanvas {
   selectionBox(ctx, value, showHandles = false) {
     const pad = 5 / this.camera.scale;
     const [left, top, right, bottom] = this.bounds(value);
+    const pinned = isPinnedImage(value);
     ctx.save();
     ctx.lineWidth = 1.5 / this.camera.scale;
-    ctx.strokeStyle = "#275fe5";
+    ctx.strokeStyle = pinned ? "#526179" : "#275fe5";
     ctx.setLineDash([4 / this.camera.scale, 3 / this.camera.scale]);
     ctx.strokeRect(left - pad, top - pad, right - left + pad * 2, bottom - top + pad * 2);
-    if (showHandles && value.type === "image") {
+    if (showHandles && value.type === "image" && !pinned) {
       ctx.setLineDash([]);
       const hs = 10 / this.camera.scale;
       ctx.fillStyle = "#fff";
@@ -894,7 +931,7 @@ export class BoardCanvas {
     if (this.selection.size !== 1) return null;
     const [id] = this.selection;
     const item = this.objects.get(id);
-    if (!item || item.value.type !== "image") return null;
+    if (!item || item.value.type !== "image" || isPinnedImage(item.value)) return null;
     const pad = 5 / this.camera.scale;
     const [, , right, bottom] = this.bounds(item.value);
     if (distance(point, [right + pad, bottom + pad]) <= 14 / this.camera.scale) return item;
@@ -937,8 +974,12 @@ export class BoardCanvas {
 
   hit(point, extraTolerance = 7, excludeImages = false) {
     const tolerance = extraTolerance / this.camera.scale;
-    return [...this.objects.values()].reverse().find(({ value }) =>
-      (!excludeImages || value.type !== "image") && this.hitObject(value, point, tolerance));
+    const items = [...this.objects.values()].reverse();
+    const hit = items.find(({ value }) =>
+      (!excludeImages || value.type !== "image") && !isPinnedImage(value) && this.hitObject(value, point, tolerance));
+    if (hit || excludeImages) return hit;
+    return items.find(({ value }) =>
+      isPinnedImage(value) && this.hitObject(value, point, tolerance));
   }
 
   constrainShape(shape, x1, y1, x2, y2, shift) {
@@ -969,10 +1010,14 @@ export class BoardCanvas {
   }
 
   beginMove(pointer, input, start) {
+    const items = [...this.selection]
+      .map((id) => this.objects.get(id))
+      .filter((item) => item && !isPinnedImage(item.value));
+    if (!items.length) return;
     this.drag = {
       kind: "move", input, pointer, start, delta: [0, 0],
-      ids: new Set(this.selection),
-      items: [...this.selection].map((id) => this.objects.get(id)).filter(Boolean),
+      ids: new Set(items.map((item) => item.id)),
+      items,
     };
     this.canvas.dataset.dragging = "";
   }
@@ -988,9 +1033,14 @@ export class BoardCanvas {
       this.beginResize(resizeItem, pointer, input);
       return;
     }
-    const image = [...this.objects.values()].reverse().find(({ value }) =>
-      value.type === "image" && this.hitObject(value, world, 0));
-    if (input === "touch" && this.penDetected && !this.selection.has(image?.id)) {
+    const items = [...this.objects.values()].reverse();
+    const image = items.find(({ value }) =>
+      value.type === "image" && !isPinnedImage(value) && this.hitObject(value, world, 0))
+      || items.find(({ value }) => isPinnedImage(value) && this.hitObject(value, world, 0));
+    if (image && isPinnedImage(image.value)) {
+      this.beginPan(pointer, input, point);
+      this.drag.image = image.id;
+    } else if (input === "touch" && this.penDetected && !this.selection.has(image?.id)) {
       this.beginPan(pointer, input, point);
       this.drag.image = image?.id;
     } else {
@@ -1107,9 +1157,14 @@ export class BoardCanvas {
         this.beginResize(resizeItem, pointer, pType);
       } else {
         const item = this.hit(world);
-        if (item) {
+        if (item && isPinnedImage(item.value)) {
+          this.drag = {
+            kind: "marquee", input: pType, pointer, start: world, current: world,
+            additive: event.shiftKey, pinnedHit: item,
+          };
+        } else if (item) {
           if (event.shiftKey) {
-            const next = new Set(this.selection);
+            const next = new Set([...this.selection].filter((id) => !isPinnedImage(this.objects.get(id)?.value)));
             if (next.has(item.id)) next.delete(item.id);
             else next.add(item.id);
             this.select(next);
@@ -1275,19 +1330,36 @@ export class BoardCanvas {
         Math.max(drag.start[1], drag.current[1]),
       ];
       if ((box[2] - box[0]) * this.camera.scale >= 4 || (box[3] - box[1]) * this.camera.scale >= 4) {
-        const picked = drag.additive ? new Set(this.selection) : new Set();
+        const picked = drag.additive
+          ? new Set([...this.selection].filter((id) => !isPinnedImage(this.objects.get(id)?.value)))
+          : new Set();
         for (const [id, { value }] of this.objects) {
-          if (boxesIntersect(box, this.bounds(value))) picked.add(id);
+          if (!isPinnedImage(value) && boxesIntersect(box, this.bounds(value))) picked.add(id);
         }
         this.select(picked);
+      } else if (drag.pinnedHit) {
+        const id = drag.pinnedHit.id;
+        if (drag.additive) {
+          if (this.selection.has(id)) {
+            const next = new Set(this.selection);
+            next.delete(id);
+            this.select(next);
+          } else if (!this.selection.size) {
+            this.select([id]);
+          }
+        } else {
+          this.select([id]);
+        }
       }
     } else if (drag.kind === "move" && Math.hypot(...drag.delta) * this.camera.scale >= 3) {
       const [dx, dy] = drag.delta;
-      const moved = drag.items.map((item) => ({
-        id: item.id,
-        expected: item.revision,
-        value: this.translateObject(item.value, dx, dy),
-      }));
+      const moved = drag.items
+        .filter((item) => !isPinnedImage(this.objects.get(item.id)?.value))
+        .map((item) => ({
+          id: item.id,
+          expected: item.revision,
+          value: this.translateObject(item.value, dx, dy),
+        }));
       if (moved.length === 1) this.callbacks.put?.(moved[0].id, moved[0].expected, moved[0].value);
       else if (moved.length > 1) this.callbacks.putMany?.(moved);
     } else if (drag.kind === "endpoint") {
@@ -1404,7 +1476,12 @@ export class BoardCanvas {
     ctx.scale(scale, scale);
     this.exporting = true;
     try {
-      for (const { value } of this.objects.values()) {
+      const items = [...this.objects.values()];
+      const ordered = [
+        ...items.filter(({ value }) => isPinnedImage(value)),
+        ...items.filter(({ value }) => !isPinnedImage(value)),
+      ];
+      for (const { value } of ordered) {
         const key = value.asset || value.src;
         const temporary = value.type === "image" && !this.imageCache.has(key);
         if (value.type === "image") await this.getImage(value).ready;

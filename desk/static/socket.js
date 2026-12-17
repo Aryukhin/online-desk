@@ -66,7 +66,10 @@ export class BoardSocket {
       else if (socket.readyState === WebSocket.OPEN) socket.send('{"type":"ping"}');
     }, HEARTBEAT);
     socket.onopen = () => {
-      if (this.ws === socket) socket.send(JSON.stringify(this.hello));
+      if (this.ws === socket) {
+        const hello = typeof this.hello === "function" ? this.hello() : this.hello;
+        socket.send(JSON.stringify(hello));
+      }
     };
     socket.onmessage = (event) => {
       if (this.ws !== socket) return;
