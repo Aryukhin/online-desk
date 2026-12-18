@@ -1,12 +1,14 @@
+import base64
 import http.cookiejar
 import json
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 from socketserver import ThreadingMixIn
@@ -713,6 +715,123 @@ class DeskTests(unittest.TestCase):
         self.assert_http(403, lambda: self.guest.call(unrelated_paths[0] + "/sync"), code="link_revoked")
         self.assertEqual(Client(self.base, revoked_default["invite"]).call(self.path + "/sync")["scope"], "board")
         self.assertEqual(le_client.call(l1_path + "/sync")["scope"], "lesson")
+
+    def test_atomic_image_batch_invalid_asset_rollback_pin_and_undo_redo(self):
+        def upload_png(tag):
+            raw = b"\x89PNG\r\n\x1a\n" + tag
+            request = Request(self.base + self.path + "/assets", data=raw, headers={
+                "X-Desk-Client": self.teacher.actor,
+                "Content-Type": "image/png",
+            })
+            with self.teacher.http.open(request, timeout=5) as response:
+                self.assertEqual(response.status, 201)
+                return json.load(response)["asset"]
+
+        assets = [upload_png(f"page-{i}".encode()) for i in (1, 3, 4)]
+        self.assertEqual(len(set(assets)), 3)
+
+        ids = [identity() for _ in range(3)]
+        import_batch = {
+            "id": identity(),
+            "kind": "batch",
+            "ops": [
+                {
+                    "kind": "put",
+                    "object": ids[i],
+                    "expected": None,
+                    "value": {
+                        "type": "image",
+                        "x": 100,
+                        "y": 50 + i * 640,
+                        "w": 420,
+                        "h": 600,
+                        "asset": assets[i],
+                        "pinned": True,
+                    },
+                }
+                for i in range(3)
+            ],
+        }
+        applied = self.op(import_batch)
+        self.assertEqual(applied["status"], "applied")
+        self.assertEqual(len(applied["changes"]), 3)
+
+        for client in (self.teacher, self.guest):
+            objs = self.sync(client)["objects"]
+            self.assertEqual([o["id"] for o in objs], ids)
+            self.assertEqual([o["value"]["asset"] for o in objs], assets)
+            self.assertTrue(all(o["value"].get("pinned") is True for o in objs))
+
+        # Invalid asset in a batch must roll back both objects and any inline src uploaded earlier in the same batch.
+        with closing(sqlite3.connect(self.database)) as db:
+            assets_before = {row[0] for row in db.execute("SELECT id FROM board_assets WHERE board=?", (self.board,))}
+        fresh_src = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nfresh-rollback").decode()
+        bad_asset_batch = {
+            "id": identity(),
+            "kind": "batch",
+            "ops": [
+                {"kind": "put", "object": identity(), "expected": None,
+                 "value": {"type": "image", "x": 0, "y": 0, "w": 100, "h": 100, "src": fresh_src, "pinned": True}},
+                {"kind": "put", "object": identity(), "expected": None,
+                 "value": {"type": "image", "x": 0, "y": 140, "w": 100, "h": 100, "asset": "0" * 64}},
+            ],
+        }
+        self.assert_http(400, lambda: self.op(bad_asset_batch))
+        self.assertEqual([o["id"] for o in self.sync()["objects"]], ids)
+        with closing(sqlite3.connect(self.database)) as db:
+            assets_after = {row[0] for row in db.execute("SELECT id FROM board_assets WHERE board=?", (self.board,))}
+        self.assertEqual(assets_after, assets_before)
+
+        # Invalid pinned field in a batch must also reject atomically.
+        bad_pin_batch = {
+            "id": identity(),
+            "kind": "batch",
+            "ops": [
+                {"kind": "put", "object": identity(), "expected": None,
+                 "value": {"type": "image", "x": 0, "y": 0, "w": 100, "h": 100, "asset": assets[0]}},
+                {"kind": "put", "object": identity(), "expected": None,
+                 "value": {"type": "image", "x": 0, "y": 140, "w": 100, "h": 100, "asset": assets[1], "pinned": "yes"}},
+            ],
+        }
+        self.assert_http(400, lambda: self.op(bad_pin_batch))
+        self.assertEqual([o["id"] for o in self.sync()["objects"]], ids)
+
+        # Single undo/redo removes and restores the entire image batch with pinned state intact.
+        undone = self.undo()
+        self.assertEqual(undone["status"], "applied")
+        self.assertEqual(len(undone["changes"]), 3)
+        self.assertEqual(self.sync()["objects"], [])
+        self.assertEqual(self.sync(self.guest)["objects"], [])
+
+        redone = self.redo()
+        self.assertEqual(redone["status"], "applied")
+        self.assertEqual(len(redone["changes"]), 3)
+        restored_objs = self.sync()["objects"]
+        self.assertEqual([o["id"] for o in restored_objs], ids)
+        self.assertEqual([o["value"]["asset"] for o in restored_objs], assets)
+        self.assertTrue(all(o["value"].get("pinned") is True for o in restored_objs))
+
+        # Pinned batch survives backup and restore.
+        restored_path = self.directory / "batch-restored" / "desk.sqlite3"
+        backup(self.database, restored_path)
+        with serve(restored_path) as restored:
+            teacher = Client(restored)
+            teacher.call("/api/login", {"password": PASSWORD})
+            objs = teacher.call(self.path + "/sync")["objects"]
+            self.assertEqual([o["id"] for o in objs], ids)
+            self.assertEqual([o["value"]["asset"] for o in objs], assets)
+            self.assertTrue(all(o["value"].get("pinned") is True for o in objs))
+
+    def test_static_pdf_notes_and_sw_cache(self):
+        with self.teacher.http.open(self.base + "/pdf-notes.js", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("text/javascript", response.headers["Content-Type"])
+            self.assertIn(b"exportNotesPdf", response.read())
+        with self.teacher.http.open(self.base + "/sw.js", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            sw = response.read().decode("utf-8")
+            self.assertIn('"/pdf-notes.js"', sw)
+            self.assertNotIn("desk-shell-v23", sw)
 
 
 if __name__ == "__main__":
