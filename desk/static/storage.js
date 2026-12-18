@@ -46,6 +46,49 @@ export async function saveSnapshot(board, state, confirmed) {
   });
 }
 export const forgetSnapshot = (board) => transaction("boards", "readwrite", (store) => store.delete(board));
+export async function forgetBoardData(cacheKey, queueKey, tokenHash = null) {
+  const db = await openStorage();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(["boards", "queue", "assets"], "readwrite");
+    const boards = tx.objectStore("boards");
+    const queue = tx.objectStore("queue");
+    const assets = tx.objectStore("assets");
+    const suffix = tokenHash ? ":" + tokenHash : null;
+    const assetToken = tokenHash ? ":" + tokenHash + ":" : null;
+    if (cacheKey) boards.delete(cacheKey);
+    if (suffix) {
+      const boardReq = boards.openKeyCursor();
+      boardReq.onsuccess = () => {
+        const cursor = boardReq.result;
+        if (!cursor) return;
+        if (typeof cursor.key === "string" && cursor.key.endsWith(suffix)) boards.delete(cursor.key);
+        cursor.continue();
+      };
+    }
+    const queueReq = queue.openCursor();
+    queueReq.onsuccess = () => {
+      const cursor = queueReq.result;
+      if (!cursor) return;
+      const boardKey = cursor.value?.board;
+      if ((queueKey && boardKey === queueKey) || (suffix && typeof boardKey === "string" && boardKey.endsWith(suffix))) {
+        cursor.delete();
+      }
+      cursor.continue();
+    };
+    const assetReq = assets.openKeyCursor();
+    assetReq.onsuccess = () => {
+      const cursor = assetReq.result;
+      if (!cursor) return;
+      const key = cursor.key;
+      if (typeof key === "string" && ((cacheKey && key.startsWith(cacheKey + ":")) || (assetToken && key.includes(assetToken)))) {
+        assets.delete(key);
+      }
+      cursor.continue();
+    };
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+  });
+}
 export const pending = (board) => transaction("queue", "readonly", (store) => store.index("board").getAll(board));
 export const enqueue = (item) => transaction("queue", "readwrite", (store) => store.add(item));
 export const asset = (key) => transaction("assets", "readonly", (store) => store.get(key));

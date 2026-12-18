@@ -5,9 +5,10 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 class ApiError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, code=None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def require(condition, message="Проверьте данные запроса."):

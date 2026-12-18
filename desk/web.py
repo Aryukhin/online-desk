@@ -1,4 +1,3 @@
-import hmac
 import json
 import os
 import re
@@ -18,7 +17,7 @@ from .protocol import TOKEN, ApiError, is_uuid, require, text_field
 from .school import School
 from .self_study import SelfStudy
 from .sms import SmsRu
-from .store import SESSION_AGE, Store, digest, encode
+from .store import DEFAULT_LINK_ID, SESSION_AGE, Store, digest, encode
 
 
 STATIC = Path(__file__).with_name("static")
@@ -137,7 +136,10 @@ class App:
         try:
             status, headers, body = self.route(request)
         except ApiError as error:
-            status, headers, body = self.json({"error": str(error)}, error.status)
+            payload = {"error": str(error)}
+            if error.code:
+                payload["code"] = error.code
+            status, headers, body = self.json(payload, error.status)
         start(f"{status} {HTTPStatus(status).phrase}", headers + [
             ("Content-Length", str(len(body))), ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
@@ -195,20 +197,32 @@ class App:
         authorization = request.get("HTTP_AUTHORIZATION", "")
         if authorization:
             token = authorization.removeprefix("Bearer ")
-            if not (authorization.startswith("Bearer ") and TOKEN.fullmatch(token) and board
-                    and hmac.compare_digest(board["invite"], token)):
-                raise ApiError(403, "Ссылка ученика больше не действует. Попросите преподавателя прислать новую.")
+            link = None
+            if authorization.startswith("Bearer ") and TOKEN.fullmatch(token):
+                link = self.store.lookup_guest_link(db, token)
+            if link is None:
+                raise ApiError(403, "Ссылка ученика больше не действует. Попросите преподавателя прислать новую.", code="link_revoked")
+            if not board or link["board"] != root_id:
+                raise ApiError(403, "Эта ссылка не даёт доступа к этой доске.", code="scope_denied")
+            if link["scope"] == "lesson" and link["lesson"] != board_id:
+                raise ApiError(403, "Эта ссылка действует только для выбранного занятия.", code="scope_denied")
+            board["access_scope"] = link["scope"]
+            board["access_mode"] = link["mode"]
             identity = "guest:" + digest(token)
         elif request.get("HTTP_X_DESK_ROLE") == "student":
             student = self.school.student(db, request)["id"]
             if not board or not db.execute("SELECT 1 FROM board_students WHERE board=? AND student=?",
                                            (root_id, student)).fetchone():
                 raise ApiError(403, "Эта доска недоступна вашему аккаунту.")
+            board["access_scope"] = "board"
+            board["access_mode"] = "edit"
             identity = "student:" + student
         else:
             self.teacher(db, request)
             if not board:
                 raise ApiError(404, "Доска не найдена.")
+            board["access_scope"] = "board"
+            board["access_mode"] = "edit"
             identity = "teacher"
         client = request.get("HTTP_X_DESK_CLIENT")
         require(is_uuid(client))
@@ -295,17 +309,29 @@ class App:
             return self.school.files.save_assignment(request, board_id)
         if method == "GET" and action == "sync":
             return self.sync(request, board_id)
+        if method == "GET" and action == "invite":
+            return self.get_invites(request, board_id)
         if method == "POST" and action == "leave":
             return self.leave(request, board_id)
         if method == "POST" and action in ("name", "grid", "invite", "delete", "operation", "preview", "presence"):
             return self.change(request, board_id, action)
         raise ApiError(404, "Страница не найдена.")
 
+    def get_invites(self, request, board_id):
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            board, actor = self.access(db, request, board_id)
+            if not actor.startswith("teacher:"):
+                raise ApiError(403, "Это действие доступно преподавателю.")
+            return self.json({"root": board["root"], "links": self.store.list_guest_links(db, board["root"])})
+
     def asset(self, request, board_id, asset, write):
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            self.access(db, request, board_id)
+            board, _ = self.access(db, request, board_id)
             if write:
+                if board["access_mode"] != "edit":
+                    raise ApiError(403, "Эта ссылка открыта только для просмотра.", code="read_only")
                 length = request.get("CONTENT_LENGTH", "")
                 require(length.isascii() and length.isdecimal() and len(length) <= 7
                         and 0 < int(length) <= MAX_IMAGE_BYTES, "Изображение превышает допустимый размер.")
@@ -332,10 +358,17 @@ class App:
     def apply_change(self, request, board_id, action, payload, connection=None, connection_actor=None):
         with self.signal:
             family = [board_id]
+            invalidated_digests = ()
+            deleted_family = None
+            bump_live = False
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE" if action not in ("preview", "presence") or "save_view" in payload else "BEGIN")
                 board, actor = self.access(db, request, board_id)
                 if action in ("name", "grid", "invite", "delete") and not actor.startswith("teacher:"):
+                    raise ApiError(403, "Это действие доступно преподавателю.")
+                if action in ("operation", "preview") and board["access_mode"] != "edit":
+                    raise ApiError(403, "Эта ссылка открыта только для просмотра.", code="read_only")
+                if action == "presence" and ("follow" in payload or "save_view" in payload) and not actor.startswith("teacher:"):
                     raise ApiError(403, "Это действие доступно преподавателю.")
                 result = {}
                 now = time.monotonic()
@@ -350,26 +383,57 @@ class App:
                     mode = payload.get("grid")
                     require(mode in ("dots", "grid", "lines", "blank"))
                     self.store.set_grid(db, board_id, mode)
-                    self.live_seq += 1
+                    bump_live = True
                     result["grid"] = mode
                 elif action == "delete":
                     family = self.store.board_family(db, board_id)
                     self.store.delete_board(db, board_id)
-                    for bucket in (self.previews, self.cursors, self.lasers, self.connections):
-                        for entry in [entry for entry in bucket if entry[0] in family]:
-                            del bucket[entry]
-                    for member in family:
-                        self.follows.pop(member, None)
-                    self.live_seq += 1
+                    deleted_family = family
                 elif action == "invite":
-                    family = self.store.board_family(db, board["root"])
-                    invite = secrets.token_urlsafe(32)
-                    db.execute("UPDATE boards SET invite=? WHERE id=?", (invite, board["root"]))
-                    for bucket in (self.previews, self.cursors, self.lasers, self.connections):
-                        for entry in [entry for entry in bucket if entry[0] in family and entry[1].startswith("guest:")]:
-                            del bucket[entry]
-                    result["invite"] = invite
-                    self.live_seq += 1
+                    invite_action = payload.get("action")
+                    require(invite_action in (None, "create", "rotate", "revoke"))
+                    root_id = board["root"]
+                    if invite_action is None:
+                        require(len(payload) == 0)
+                        invite_action = "rotate"
+                        link_id = DEFAULT_LINK_ID
+                    else:
+                        link_id = payload.get("id", DEFAULT_LINK_ID if invite_action == "rotate" else None)
+                    if invite_action == "create":
+                        scope = payload.get("scope", "board")
+                        mode = payload.get("mode", "edit")
+                        lesson = payload.get("lesson")
+                        require(scope in ("board", "lesson") and mode in ("edit", "view"))
+                        if scope == "board":
+                            require(lesson is None)
+                        else:
+                            require(is_uuid(lesson))
+                        try:
+                            created = self.store.create_guest_link(db, root_id, scope, lesson, mode)
+                        except ValueError as error:
+                            raise ApiError(400, str(error)) from None
+                        result = {"link": created, "links": self.store.list_guest_links(db, root_id)}
+                    elif invite_action == "rotate":
+                        require(link_id == DEFAULT_LINK_ID or is_uuid(link_id))
+                        rotated, invalidated_digests = self.store.rotate_guest_link(db, root_id, link_id)
+                        if rotated is None:
+                            raise ApiError(404, "Ссылка не найдена.")
+                        family = self.store.board_family(db, root_id)
+                        result = {"link": rotated, "links": self.store.list_guest_links(db, root_id)}
+                        if link_id == DEFAULT_LINK_ID:
+                            result["invite"] = rotated["token"]
+                        bump_live = True
+                    else:
+                        require(link_id == DEFAULT_LINK_ID or is_uuid(link_id))
+                        replacement, invalidated_digests = self.store.revoke_guest_link(db, root_id, link_id)
+                        if not invalidated_digests:
+                            raise ApiError(404, "Ссылка не найдена.")
+                        family = self.store.board_family(db, root_id)
+                        result = {"links": self.store.list_guest_links(db, root_id)}
+                        if replacement is not None:
+                            result["link"] = replacement
+                            result["invite"] = replacement["token"]
+                        bump_live = True
                 elif action == "operation":
                     op = operation(payload)
                     for sub in op.get("ops", [op]):
@@ -389,43 +453,61 @@ class App:
                                 del self.previews[pkey]
                                 removed_preview = True
                     if removed_preview:
-                        self.live_seq += 1
+                        bump_live = True
                     for pkey, preview_item in self.previews.items():
                         if pkey[0] == board_id and pkey[1] == live_actor:
                             preview_item["until"] = max(preview_item["until"], now + PREVIEW_WINDOW)
                 elif action == "presence":
                     role = "teacher" if actor.startswith("teacher:") else "guest"
-                    if "cursor" in payload:
-                        pt = payload["cursor"]
-                        if pt is None:
+                    has_cursor = "cursor" in payload
+                    cursor_pt = payload.get("cursor")
+                    if has_cursor and cursor_pt is not None:
+                        require(isinstance(cursor_pt, list) and len(cursor_pt) == 2 and all(number(n) for n in cursor_pt))
+                    has_laser = "laser" in payload
+                    laser_pts = payload.get("laser")
+                    if has_laser and laser_pts is not None:
+                        require(isinstance(laser_pts, list) and 1 <= len(laser_pts) <= 200)
+                        require(all(isinstance(p, list) and len(p) == 2 and all(number(n) for n in p) for p in laser_pts))
+                    follow_box = follow_id = None
+                    if "follow" in payload:
+                        follow_box = view_box(payload["follow"])
+                        follow_id = payload["follow"].get("id")
+                        require(is_uuid(follow_id))
+                    saved_box = view_box(payload["save_view"]) if "save_view" in payload else None
+                    if follow_box is not None:
+                        self.store.set_view(db, board_id, follow_box)
+                    if saved_box is not None:
+                        self.store.set_view(db, board_id, saved_box)
+                    if has_cursor:
+                        if cursor_pt is None:
                             self.cursors.pop(key, None)
                         else:
-                            require(isinstance(pt, list) and len(pt) == 2 and all(number(n) for n in pt))
-                            self.cursors[key] = {"role": role, "point": pt, "until": now + LIVE_WINDOW}
-                        self.live_seq += 1
-                    if "laser" in payload:
-                        pts = payload["laser"]
-                        if pts is None:
+                            self.cursors[key] = {"role": role, "point": cursor_pt, "until": now + LIVE_WINDOW}
+                        bump_live = True
+                    if has_laser:
+                        if laser_pts is None:
                             self.lasers.pop(key, None)
                         else:
-                            require(isinstance(pts, list) and 1 <= len(pts) <= 200)
-                            require(all(isinstance(p, list) and len(p) == 2 and all(number(n) for n in p) for p in pts))
-                            self.lasers[key] = {"role": role, "points": pts, "until": now + LASER_WINDOW}
-                        self.live_seq += 1
-                    if "follow" in payload:
-                        if not actor.startswith("teacher:"):
-                            raise ApiError(403, "Это действие доступно преподавателю.")
-                        box = view_box(payload["follow"])
-                        fid = payload["follow"].get("id")
-                        require(is_uuid(fid))
-                        self.follows[board_id] = {"id": fid, **box, "until": now + FOLLOW_WINDOW}
-                        self.store.set_view(db, board_id, box)
-                        self.live_seq += 1
-                    if "save_view" in payload:
-                        if actor.startswith("teacher:"):
-                            self.store.set_view(db, board_id, view_box(payload["save_view"]))
+                            self.lasers[key] = {"role": role, "points": laser_pts, "until": now + LASER_WINDOW}
+                        bump_live = True
+                    if follow_box is not None:
+                        self.follows[board_id] = {"id": follow_id, **follow_box, "until": now + FOLLOW_WINDOW}
+                        bump_live = True
                 else:
                     result = self.update_preview(db, key, payload, now)
+            if deleted_family is not None:
+                for bucket in (self.previews, self.cursors, self.lasers, self.connections):
+                    for entry in [entry for entry in bucket if entry[0] in deleted_family]:
+                        del bucket[entry]
+                for member in deleted_family:
+                    self.follows.pop(member, None)
+                bump_live = True
+            elif invalidated_digests:
+                prefixes = tuple(f"guest:{d}:" for d in invalidated_digests)
+                self._purge_actors(family, lambda actor_id: actor_id.startswith(prefixes))
+                bump_live = True
+            if bump_live:
+                self.live_seq += 1
             for member in family:
                 self.notify_board(member)
         return result
@@ -563,7 +645,9 @@ class App:
                 preview["revision"] = item["revision"]
             previews.append(preview)
         result = {
-            "schema": 1, "title": board["title"], "root": board["root"], "grid": self.store.get_grid(db, board_id),
+            "schema": 1, "title": board["title"],
+            "root": board["id"] if board.get("access_scope") == "lesson" else board["root"],
+            "grid": self.store.get_grid(db, board_id),
             "live": f"{self.live_version}.{self.live_seq}",
             "participants": sum(key[0] == board_id for key in self.connections),
             "previews": previews,
@@ -580,6 +664,9 @@ class App:
             result["invite"] = board["invite"]
         elif actor.startswith("student:"):
             result["student"] = actor.split(":")[1]
+        elif actor.startswith("guest:"):
+            result["scope"] = board["access_scope"]
+            result["mode"] = board["access_mode"]
         return result
 
     def socket_join(self, request, board_id, connection):
@@ -627,22 +714,37 @@ class App:
         with self.signal:
             self.prune_ephemeral(time.monotonic())
 
-    def evict_students(self, board_id, keep_student=None):
-        keep_prefix = f"student:{keep_student}:" if keep_student else None
-        def drop(actor):
-            return actor.startswith("student:") and (keep_prefix is None or not actor.startswith(keep_prefix))
-        with self.signal:
-            changed = False
-            for bucket in (self.previews, self.cursors, self.lasers):
-                for key in [k for k in bucket if k[0] == board_id and drop(k[1])]:
-                    del bucket[key]
-                    changed = True
-            for key in [k for k in self.connections if k[0] == board_id and drop(k[1])]:
-                del self.connections[key]
+    def _purge_actors(self, boards, drop):
+        board_set = set(boards)
+        changed = False
+        for bucket in (self.previews, self.cursors, self.lasers):
+            for key in [k for k in bucket if k[0] in board_set and drop(k[1])]:
+                del bucket[key]
                 changed = True
-            if changed:
+        for key in [k for k in self.connections if k[0] in board_set and drop(k[1])]:
+            del self.connections[key]
+            changed = True
+        return changed
+
+    def evict_family(self, boards, *, evict_students=False, keep_student=None, guest_digests=()):
+        if not boards:
+            return
+        keep_prefix = f"student:{keep_student}:" if keep_student else None
+        guest_prefixes = tuple(f"guest:{d}:" for d in guest_digests)
+
+        def drop(actor):
+            if evict_students and actor.startswith("student:") and (keep_prefix is None or not actor.startswith(keep_prefix)):
+                return True
+            return bool(guest_prefixes and actor.startswith(guest_prefixes))
+
+        with self.signal:
+            if self._purge_actors(boards, drop) or guest_prefixes:
                 self.live_seq += 1
-            self.notify_board(board_id)
+            for board_id in boards:
+                self.notify_board(board_id)
+
+    def evict_students(self, board_id, keep_student=None):
+        self.evict_family([board_id], evict_students=True, keep_student=keep_student)
 
     def prune_ephemeral(self, now):
         boards = set()

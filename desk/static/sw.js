@@ -1,4 +1,4 @@
-const CACHE = "desk-shell-v22";
+const CACHE = "desk-shell-v23";
 const ASSETS = ["/", "/style.css", "/app.js", "/canvas.js", "/storage.js", "/school.js", "/plan.js", "/learning.js", "/self-study.js", "/homework-files.js", "/pdf-preview.js", "/socket.js"];
 
 self.addEventListener("install", (event) => {

@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import threading
+import uuid
 from base64 import b64decode
 from pathlib import Path
 from unittest.mock import patch
@@ -1052,6 +1053,357 @@ def check_stylus_sync_resilience(browser, url):
     guest_context.close()
 
 
+def snapshot_count(page):
+    return page.evaluate("""async () => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("boards").objectStore("boards").count();
+            r.onsuccess = () => { db.close(); resolve(r.result); };
+        });
+    }""")
+
+
+def queue_count(page):
+    return page.evaluate("""async () => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("queue").objectStore("queue").count();
+            r.onsuccess = () => { db.close(); resolve(r.result); };
+        });
+    }""")
+
+
+def check_guest_links_and_revocation(browser, url):
+    teacher_ctx = browser.new_context(viewport={"width": 1200, "height": 780})
+    viewer_ctx = browser.new_context(viewport={"width": 1100, "height": 760})
+    editor_ctx = browser.new_context(viewport={"width": 1100, "height": 760})
+    default_ctx = browser.new_context(viewport={"width": 1100, "height": 760})
+    teacher = teacher_ctx.new_page()
+    viewer = viewer_ctx.new_page()
+    editor = editor_ctx.new_page()
+    default_guest = default_ctx.new_page()
+    errors = []
+    for p in (teacher, viewer, editor, default_guest):
+        p.on("pageerror", lambda err: errors.append(str(err)))
+
+    # Teacher logs in, creates two students, creates a board and two lessons.
+    teacher.goto(url + "/teacher")
+    teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
+    teacher.get_by_role("button", name="Войти").click()
+    expect(teacher.get_by_role("link", name="Ученики")).to_be_visible(timeout=7000)
+
+    teacher.goto(url + "/students")
+    for name, username in (("Алиса", "alice_links"), ("Борис", "boris_links")):
+        teacher.get_by_role("button", name="Добавить ученика").click()
+        teacher.get_by_label("Имя ученика").fill(name)
+        teacher.get_by_label("Логин", exact=True).fill(username)
+        teacher.get_by_role("button", name="Добавить", exact=True).click()
+        expect(teacher.locator("#roster-list")).to_contain_text(name)
+
+    teacher.goto(url + "/teacher?section=boards")
+    teacher.get_by_role("button", name="Новая доска").click()
+    teacher.get_by_label("Название", exact=True).fill("Геометрия")
+    teacher.get_by_role("button", name="Сохранить", exact=True).click()
+    saved(teacher)
+    root_id = urlparse(teacher.url).path.split("/")[-1]
+
+    # Assign Alice to the board.
+    teacher.get_by_role("button", name="Ученик", exact=True).click()
+    teacher.get_by_label("Выберите ученика").select_option(label="Алиса (alice_links)")
+    teacher.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(teacher.locator("#assignment-dialog")).to_be_hidden()
+
+    # Create Lesson 1 and Lesson 2.
+    teacher.locator("#board-lessons").click()
+    teacher.get_by_label("Тема нового занятия").fill("Треугольники")
+    teacher.get_by_role("button", name="Создать занятие").click()
+    expect(teacher.locator("#board-title")).to_have_text("Треугольники", timeout=7000)
+    saved(teacher)
+    lesson1_id = urlparse(teacher.url).path.split("/")[-1]
+    teacher.get_by_role("button", name="Синий", exact=True).click()
+    draw(teacher, (380, 220), (490, 220))
+    saved(teacher)
+
+    teacher.locator("#board-lessons").click()
+    teacher.get_by_label("Тема нового занятия").fill("Окружности")
+    teacher.get_by_role("button", name="Создать занятие").click()
+    expect(teacher.locator("#board-title")).to_have_text("Окружности", timeout=7000)
+    saved(teacher)
+    lesson2_id = urlparse(teacher.url).path.split("/")[-1]
+
+    # Open Invite dialog: create lesson1 edit link and lesson1 view link.
+    teacher.get_by_role("button", name="Ссылка ученику").click()
+    default_url = teacher.get_by_label("Адрес доски").input_value()
+    expect(teacher.locator("#invite-scope")).to_be_visible()
+
+    teacher.locator("#invite-scope").select_option("lesson")
+    teacher.locator("#invite-lesson").select_option(lesson1_id)
+    teacher.locator("#invite-mode").select_option("edit")
+    teacher.locator("#invite-create").click()
+    expect(teacher.locator("#invite-feedback")).to_have_text("Ссылка создана.")
+
+    teacher.locator("#invite-scope").select_option("lesson")
+    teacher.locator("#invite-lesson").select_option(lesson1_id)
+    teacher.locator("#invite-mode").select_option("view")
+    teacher.locator("#invite-create").click()
+    expect(teacher.locator("#invite-links-list .invite-link-card")).to_have_count(2)
+
+    lesson_edit_card = teacher.locator('#invite-links-list .invite-link-card[data-link-scope="lesson"][data-link-mode="edit"]')
+    lesson_view_card = teacher.locator('#invite-links-list .invite-link-card[data-link-scope="lesson"][data-link-mode="view"]')
+    lesson_edit_url = lesson_edit_card.locator("input").input_value()
+    lesson_view_url = lesson_view_card.locator("input").input_value()
+    assert f"/join/{lesson1_id}?lesson=1#" in lesson_edit_url
+    assert f"/join/{lesson1_id}?lesson=1#" in lesson_view_url
+    lesson_edit_token = lesson_edit_url.split("#", 1)[1]
+    lesson_view_token = lesson_view_url.split("#", 1)[1]
+    teacher.get_by_role("button", name="Закрыть", exact=True).click()
+
+    # Create a future Lesson 3 AFTER lesson links were created.
+    teacher.locator("#board-lessons").click()
+    teacher.get_by_label("Тема нового занятия").fill("Будущие векторы")
+    teacher.get_by_role("button", name="Создать занятие").click()
+    expect(teacher.locator("#board-title")).to_have_text("Будущие векторы", timeout=7000)
+    saved(teacher)
+    lesson3_id = urlparse(teacher.url).path.split("/")[-1]
+
+    # Navigate teacher back to Lesson 1 for live collaboration with viewer & editor.
+    teacher.goto(url + f"/board/{lesson1_id}?lesson=1")
+    saved(teacher)
+
+    # Open lesson-only edit link: routes directly to lesson1, hides lessons button, allows editing.
+    editor.goto(lesson_edit_url)
+    saved(editor)
+    expect(editor.locator("#board-title")).to_have_text("Треугольники")
+    expect(editor.locator("#board-lessons")).to_be_hidden()
+    expect(editor.locator("#readonly-badge")).to_be_hidden()
+    editor.get_by_role("button", name="Зелёный", exact=True).click()
+    draw(editor, (380, 290), (490, 290))
+    saved(editor)
+    pixel(teacher, (435, 290), "#14795c")
+
+    # Queue an offline edit on lesson1, close the tab, reconnect, then probe forbidden scopes with the same token:
+    # scope denial MUST return 403 while preserving authorized lesson1 snapshot and queued edit in IndexedDB.
+    editor.wait_for_function("() => Boolean(navigator.serviceWorker.controller)")
+    editor.wait_for_function("""async () => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("boards").objectStore("boards").count();
+            r.onsuccess = () => { db.close(); resolve(r.result >= 1); };
+        });
+    }""")
+    editor_ctx.set_offline(True)
+    expect(editor.locator("#status")).to_have_text("Нет связи")
+    editor.get_by_role("button", name="Синий", exact=True).click()
+    draw(editor, (380, 360), (490, 360))
+    editor.wait_for_function("""async () => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("queue").objectStore("queue").count();
+            r.onsuccess = () => { db.close(); resolve(r.result === 1); };
+        });
+    }""")
+    editor.close()
+    editor_ctx.set_offline(False)
+
+    # Lesson-only link MUST reject root, sibling lesson2, and newly created future lesson3 without wiping local data.
+    probe = editor_ctx.new_page()
+    probe.on("pageerror", lambda err: errors.append(str(err)))
+    for forbidden_url in (
+        url + f"/join/{root_id}#{lesson_edit_token}",
+        url + f"/join/{lesson2_id}?lesson=1#{lesson_edit_token}",
+        url + f"/join/{lesson3_id}?lesson=1#{lesson_edit_token}",
+        url + f"/join/{uuid.uuid4()}?lesson=1#{lesson_edit_token}",
+    ):
+        probe.goto(forbidden_url)
+        expect(probe.locator("#entrance-title")).to_have_text("Доска недоступна", timeout=7000)
+        assert queue_count(probe) == 1
+        assert snapshot_count(probe) >= 1
+    probe.close()
+
+    # Reopening the authorized lesson flushes the preserved offline edit cleanly.
+    editor = editor_ctx.new_page()
+    editor.on("pageerror", lambda err: errors.append(str(err)))
+    editor.goto(lesson_edit_url)
+    saved(editor)
+    pixel(teacher, (435, 360), "#275fe5")
+    editor.wait_for_function("""async () => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("queue").objectStore("queue").count();
+            r.onsuccess = () => { db.close(); resolve(r.result === 0); };
+        });
+    }""")
+
+    # Open lesson-only view link: verify UI/canvas view-only enforcement + pan/zoom/live updates/follow.
+    viewer.goto(lesson_view_url)
+    saved(viewer)
+    expect(viewer.locator("#board-title")).to_have_text("Треугольники")
+    expect(viewer.locator("#readonly-badge")).to_be_visible()
+    expect(viewer.locator("#readonly-badge")).to_have_text("Только просмотр")
+    expect(viewer.locator("#board-lessons")).to_be_hidden()
+    for selector in (
+        'button[data-tool="pen"]', 'button[data-tool="highlighter"]', 'button[data-tool="eraser"]',
+        'button[data-tool="text"]', 'button[data-tool="select"]', "#add-image", "#navigation-gestures",
+        "#undo", "#redo", ".shape-row", ".tool-options",
+    ):
+        expect(viewer.locator(selector)).to_be_hidden()
+    expect(viewer.locator('button[data-tool="hand"]')).to_have_attribute("aria-pressed", "true")
+    expect(viewer.locator('button[data-tool="laser"]')).to_be_visible()
+
+    # Dragging in viewer pans (does not draw); shortcuts (P, Ctrl+Z, Delete) do not edit.
+    before_count = len(state(teacher, lesson1_id)["objects"])
+    viewer.keyboard.press("KeyP")
+    expect(viewer.locator('button[data-tool="hand"]')).to_have_attribute("aria-pressed", "true")
+    draw(viewer, (500, 350), (580, 390))
+    viewer.keyboard.press("ControlOrMeta+z")
+    viewer.keyboard.press("Delete")
+    viewer.locator("#zoom-in").click()
+    expect(viewer.locator("#zoom-reset")).not_to_have_text("100%")
+    assert len(state(teacher, lesson1_id)["objects"]) == before_count
+
+    # Live state updates (e.g. teacher changing the lesson grid) MUST NOT abort an active pan gesture in viewer.
+    start_cam = viewer.evaluate(f"() => JSON.parse(localStorage.getItem('desk-cam:{lesson1_id}') || '{{\"x\":0,\"y\":0,\"scale\":1}}')")
+    initial_grid_label = viewer.locator("#grid-mode").text_content()
+    p0 = canvas_point(viewer, 500, 350)
+    p1 = canvas_point(viewer, 560, 370)
+    p2 = canvas_point(viewer, 640, 410)
+    viewer.mouse.move(*p0)
+    viewer.mouse.down()
+    viewer.mouse.move(*p1, steps=3)
+    expect(viewer.locator("#canvas")).to_have_attribute("data-dragging", "")
+    teacher.locator("#grid-mode").click()
+    expect(viewer.locator("#grid-mode")).not_to_have_text(initial_grid_label, timeout=7000)
+    expect(viewer.locator("#canvas")).to_have_attribute("data-dragging", "")
+    viewer.mouse.move(*p2, steps=4)
+    viewer.mouse.up()
+    end_cam = viewer.evaluate(f"() => JSON.parse(localStorage.getItem('desk-cam:{lesson1_id}') || '{{\"x\":0,\"y\":0,\"scale\":1}}')")
+    assert abs((end_cam["x"] - start_cam["x"]) - 140) <= 5, (start_cam, end_cam)
+    assert abs((end_cam["y"] - start_cam["y"]) - 60) <= 5, (start_cam, end_cam)
+
+    # Teacher draws live and calls "Позвать" (follow) -> viewer sees live update & follow notice.
+    teacher.get_by_role("button", name="Красный", exact=True).click()
+    draw(teacher, (540, 260), (650, 260))
+    saved(teacher)
+    verify(teacher, lesson1_id, lambda data: len(data["objects"]) == before_count + 1)
+    teacher.locator("#follow-me").click()
+    expect(viewer.locator("#board-notice")).to_contain_text("Преподаватель показал свой экран.", timeout=7000)
+
+    # Offline cache preserves view-only mode on offline reload.
+    viewer.wait_for_function("() => Boolean(navigator.serviceWorker.controller)")
+    viewer.wait_for_function("""async () => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("boards").objectStore("boards").count();
+            r.onsuccess = () => { db.close(); resolve(r.result >= 1); };
+        });
+    }""")
+    viewer_ctx.set_offline(True)
+    viewer.reload(wait_until="domcontentloaded")
+    expect(viewer.locator("#readonly-badge")).to_be_visible(timeout=7000)
+    expect(viewer.locator('button[data-tool="pen"]')).to_be_hidden()
+    expect(viewer.locator('button[data-tool="hand"]')).to_have_attribute("aria-pressed", "true")
+    viewer_ctx.set_offline(False)
+    saved(viewer)
+
+    # Wrong-scope access with viewer token preserves authorized lesson1 snapshot in IndexedDB.
+    vprobe = viewer_ctx.new_page()
+    vprobe.on("pageerror", lambda err: errors.append(str(err)))
+    vprobe.goto(url + f"/join/{root_id}#{lesson_view_token}")
+    expect(vprobe.locator("#entrance-title")).to_have_text("Доска недоступна", timeout=7000)
+    assert snapshot_count(vprobe) >= 1
+    vprobe.close()
+
+    # Revoke ONLY the lesson-view link -> viewer is evicted & its snapshot cleared; editor stays alive!
+    teacher.get_by_role("button", name="Ссылка ученику").click()
+    expect(lesson_view_card).to_be_visible()
+    lesson_view_card.get_by_role("button", name="Отключить").click()
+    expect(teacher.locator("#invite-feedback")).to_have_text("Ссылка отключена.")
+    teacher.get_by_role("button", name="Закрыть", exact=True).click()
+
+    expect(viewer.locator("#entrance-title")).to_have_text("Доска недоступна", timeout=7000)
+    viewer.wait_for_function("""async () => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("boards").objectStore("boards").count();
+            r.onsuccess = () => { db.close(); resolve(r.result === 0); };
+        });
+    }""")
+    expect(editor.locator("#status")).to_have_text("Сохранено")
+
+    # Student-change guest-link revocation prompt in assignment-dialog.
+    default_guest.goto(default_url)
+    saved(default_guest)
+    default_guest.wait_for_function("""async () => {
+        const db = await new Promise((resolve) => {
+            const r = indexedDB.open("online-desk", 2);
+            r.onsuccess = () => resolve(r.result);
+        });
+        return new Promise((resolve) => {
+            const r = db.transaction("boards").objectStore("boards").count();
+            r.onsuccess = () => { db.close(); resolve(r.result >= 1); };
+        });
+    }""")
+
+    # Change student Alice -> Bob WITHOUT checking revoke checkbox: warning shown, guest stays alive.
+    teacher.get_by_role("button", name="Ученик", exact=True).click()
+    expect(teacher.locator("#assignment-guest-warning")).to_be_hidden()
+    teacher.get_by_label("Выберите ученика").select_option(label="Борис (boris_links)")
+    expect(teacher.locator("#assignment-guest-warning")).to_be_visible()
+    expect(teacher.locator("#assignment-guest-warning-text")).to_contain_text("занятия")
+    expect(teacher.locator("#assignment-revoke-links")).not_to_be_checked()
+    teacher.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(teacher.locator("#assignment-dialog")).to_be_hidden()
+    expect(default_guest.locator("#status")).to_have_text("Сохранено")
+    expect(editor.locator("#status")).to_have_text("Сохранено")
+
+    # Unassign student WITH revoke checkbox checked: BOTH default guest AND lesson editor evicted + snapshots cleared!
+    teacher.get_by_role("button", name="Ученик", exact=True).click()
+    teacher.get_by_label("Выберите ученика").select_option("")
+    expect(teacher.locator("#assignment-guest-warning")).to_be_visible()
+    teacher.locator("#assignment-revoke-links").check()
+    teacher.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(teacher.locator("#assignment-dialog")).to_be_hidden()
+
+    for evicted in (default_guest, editor):
+        expect(evicted.locator("#entrance-title")).to_have_text("Доска недоступна", timeout=7000)
+        evicted.wait_for_function("""async () => {
+            const db = await new Promise((resolve) => {
+                const r = indexedDB.open("online-desk", 2);
+                r.onsuccess = () => resolve(r.result);
+            });
+            return new Promise((resolve) => {
+                const r = db.transaction("boards").objectStore("boards").count();
+                r.onsuccess = () => { db.close(); resolve(r.result === 0); };
+            });
+        }""")
+        assert snapshot_count(evicted) == 0
+
+    assert not errors, errors
+    for ctx in (teacher_ctx, viewer_ctx, editor_ctx, default_ctx):
+        ctx.close()
+
+
 def main():
     with tempfile.TemporaryDirectory() as temporary, serve(Path(temporary) / "desk.sqlite3", PASSWORD) as url, sync_playwright() as p:
         browser = p.chromium.launch(channel=os.environ.get("DESK_TEST_CHANNEL") or None)
@@ -1230,7 +1582,8 @@ def main():
         check_navigation_gestures(browser, url)
         check_offline_undo_redo_follow_up(browser, url)
         check_stylus_sync_resilience(browser, url)
-        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, stylus sync resilience, link rotation")
+        check_guest_links_and_revocation(browser, url)
+        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, stylus sync resilience, link rotation, lesson/view guest links, student-change revocation")
         browser.close()
 
 

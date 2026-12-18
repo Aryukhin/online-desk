@@ -7,9 +7,10 @@ const MAX_FRAME = 1_600_000;
 const BUFFER_LIMIT = 256 * 1024;
 
 class SocketError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = null) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -82,7 +83,7 @@ export class BoardSocket {
   async receive(frame, socket, previews) {
     if (frame.type === "pong") return;
     if (frame.type === "error") {
-      const error = new SocketError(frame.status, frame.message);
+      const error = new SocketError(frame.status, frame.message, frame.code || null);
       if (this.handlers.error(error)) this.suspend();
       else this.drop(socket);
       return;
@@ -92,7 +93,7 @@ export class BoardSocket {
       if (!pending) return;
       clearTimeout(pending.timer);
       this.pending.delete(frame.reply);
-      if (frame.status) pending.reject(new SocketError(frame.status, frame.message));
+      if (frame.status) pending.reject(new SocketError(frame.status, frame.message, frame.code || null));
       else pending.resolve(frame.result);
       return;
     }

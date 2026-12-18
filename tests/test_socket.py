@@ -49,14 +49,16 @@ class SocketTests(unittest.TestCase):
         })
 
     @contextmanager
-    def open(self, role="teacher", client=None, **options):
+    def open(self, role="teacher", client=None, path=None, invite=None, **options):
         cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in client.cookies) if client else ""
+        target = path or self.path
+        token = self.invite if invite is None else invite
         with connect(
-            self.base.replace("http://", "ws://", 1) + self.path + "/ws",
+            self.base.replace("http://", "ws://", 1) + target + "/ws",
             origin=self.base, additional_headers=options.pop("additional_headers", {"Cookie": cookies}), **options,
         ) as ws:
             send(ws, "hello", client=client.actor if client else identity(), role=role,
-                 **({"invite": self.invite} if role == "guest" else {}))
+                 **({"invite": token} if role == "guest" else {}))
             yield ws
 
     def test_authentication_with_multiple_cookie_headers(self):
@@ -367,3 +369,129 @@ class SocketTests(unittest.TestCase):
                 send(teacher, "preview", data={"id": orphan, "item": {**stroke(), "points": [[10, 70], [30, 70]]}})
                 state(guest, lambda f: any(p["id"] == orphan for p in f["preview"]["replace"]))
                 state(guest, lambda f: orphan in f["preview"]["remove"])
+
+    def test_lesson_scope_and_view_only_socket_enforcement(self):
+        lesson1 = self.teacher.call(self.path + "/lessons", {"title": "Дроби", "day": "2026-12-11"})["id"]
+        lesson2 = self.teacher.call(self.path + "/lessons", {"title": "Уравнения", "day": "2026-12-12"})["id"]
+        l1_path = "/api/boards/" + lesson1
+        l2_path = "/api/boards/" + lesson2
+
+        board_view = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "board", "lesson": None, "mode": "view",
+        })["link"]
+        lesson_edit = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "lesson", "lesson": lesson1, "mode": "edit",
+        })["link"]
+        lesson_view = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "lesson", "lesson": lesson1, "mode": "view",
+        })["link"]
+        future_lesson = self.teacher.call(self.path + "/lessons", {"title": "Будущее занятие", "day": "2026-12-13"})["id"]
+        future_path = "/api/boards/" + future_lesson
+        other_board = self.teacher.call("/api/boards", {"title": "Другая доска"})["id"]
+        other_path = "/api/boards/" + other_board
+
+        # A valid lesson link outside its scope returns 403 scope_denied and closes the socket.
+        for token in (lesson_edit["token"], lesson_view["token"]):
+            for forbidden in (self.path, l2_path, future_path, other_path, "/api/boards/" + identity()):
+                with self.open("guest", path=forbidden, invite=token) as ws:
+                    err = receive(ws, lambda f: f["type"] == "error")
+                    self.assertEqual((err["status"], err.get("code")), (403, "scope_denied"))
+                    with self.assertRaises(ConnectionClosed):
+                        ws.recv(timeout=2)
+
+        # View-only socket receives live updates, previews, cursors, lasers, and follow; can send cursor/laser.
+        with self.open(client=self.teacher, path=l1_path) as teacher, \
+                self.open("guest", path=l1_path, invite=lesson_view["token"]) as viewer:
+            initial = state(viewer)["state"]
+            self.assertEqual((initial["scope"], initial["mode"]), ("lesson", "view"))
+            state(teacher, lambda f: f["state"]["participants"] == 2)
+
+            draw = put(stroke("#275fe5"))
+            send(teacher, "preview", data={"id": draw["object"], "item": draw["value"]})
+            state(viewer, lambda f: any(p["id"] == draw["object"] for p in f["preview"]["replace"]))
+            send(teacher, "operation", data=draw, reply=identity())
+            self.assertEqual(receive(teacher, lambda f: f["type"] == "ack")["result"]["status"], "applied")
+            state(viewer, lambda f: any(e["id"] == draw["id"] for e in f["state"].get("events", [])))
+
+            follow_id = identity()
+            box = {"left": 0, "top": 0, "right": 500, "bottom": 400}
+            send(teacher, "presence", data={"cursor": [10, 20], "laser": [[10, 20], [30, 40]], "follow": {"id": follow_id, **box}})
+            seen = state(viewer, lambda f: f["state"].get("follow", {}).get("id") == follow_id)["state"]
+            self.assertEqual(seen["cursors"][0]["point"], [10, 20])
+            self.assertEqual(seen["lasers"][0]["points"], [[10, 20], [30, 40]])
+
+            send(viewer, "presence", data={"cursor": [50, 60], "laser": [[50, 60]]})
+            seen_by_teacher = state(teacher, lambda f: bool(f["state"]["lasers"]))["state"]
+            self.assertEqual(seen_by_teacher["cursors"][0]["point"], [50, 60])
+            self.assertEqual(seen_by_teacher["lasers"][0]["points"], [[50, 60]])
+
+        # View-only sockets reject operation, preview, and persisted presence (save_view / follow) with 403 + close.
+        for token, target in ((board_view["token"], self.path), (lesson_view["token"], l1_path)):
+            for kind, data, extra in (
+                ("operation", put(stroke()), {"reply": identity()}),
+                ("preview", {"id": identity(), "item": stroke()}, {}),
+                ("presence", {"save_view": {"left": 1, "top": 2, "right": 100, "bottom": 100}}, {}),
+                ("presence", {"follow": {"id": identity(), "left": 1, "top": 2, "right": 100, "bottom": 100}}, {}),
+            ):
+                with self.open("guest", path=target, invite=token) as ws:
+                    self.assertEqual(state(ws)["state"]["mode"], "view")
+                    send(ws, kind, data=data, **extra)
+                    self.assertEqual(receive(ws, lambda f: f["type"] == "error")["status"], 403)
+                    with self.assertRaises(ConnectionClosed):
+                        ws.recv(timeout=2)
+
+    def test_individual_assignment_and_archive_revocation_evict_matching_sockets(self):
+        lesson1 = self.teacher.call(self.path + "/lessons", {"title": "Дроби", "day": "2026-12-11"})["id"]
+        l1_path = "/api/boards/" + lesson1
+        student_id = self.teacher.call("/api/students", {"name": "Алиса", "username": "alice_ws"})["id"]
+        self.teacher.call(self.path + "/assignment", {"student": student_id})
+
+        board_view = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "board", "lesson": None, "mode": "view",
+        })["link"]
+        lesson_edit = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "lesson", "lesson": lesson1, "mode": "edit",
+        })["link"]
+
+        with self.open("guest", path=self.path, invite=self.invite) as default_ws, \
+                self.open("guest", path=self.path, invite=board_view["token"]) as bv_ws, \
+                self.open("guest", path=l1_path, invite=lesson_edit["token"]) as le_ws:
+            self.assertEqual(state(default_ws)["state"]["scope"], "board")
+            self.assertEqual(state(bv_ws)["state"]["mode"], "view")
+            self.assertEqual(state(le_ws)["state"]["scope"], "lesson")
+
+            # Revoking lesson_edit evicts ONLY le_ws with link_revoked; default_ws and bv_ws keep working.
+            self.teacher.call(self.path + "/invite", {"action": "revoke", "id": lesson_edit["id"]})
+            err = receive(le_ws, lambda f: f["type"] == "error")
+            self.assertEqual((err["status"], err.get("code")), (403, "link_revoked"))
+            with self.assertRaises(ConnectionClosed):
+                le_ws.recv(timeout=2)
+            draw = put(stroke("#14795c"))
+            self.teacher.call(self.path + "/operation", draw)
+            state(default_ws, lambda f: any(e["id"] == draw["id"] for e in f["state"].get("events", [])))
+            state(bv_ws, lambda f: any(e["id"] == draw["id"] for e in f["state"].get("events", [])))
+
+            # Reassigning / unassigning with revokeGuestLinks=True evicts ALL remaining guest sockets.
+            self.teacher.call(self.path + "/assignment", {"student": None, "revokeGuestLinks": True})
+            for ws in (default_ws, bv_ws):
+                err = receive(ws, lambda f: f["type"] == "error")
+                self.assertEqual((err["status"], err.get("code")), (403, "link_revoked"))
+                with self.assertRaises(ConnectionClosed):
+                    ws.recv(timeout=2)
+
+        # Archiving student evicts open guest sockets on both root and lesson.
+        self.teacher.call(self.path + "/assignment", {"student": student_id})
+        fresh_default = self.teacher.call(self.path + "/sync")["invite"]
+        fresh_lesson = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "lesson", "lesson": lesson1, "mode": "view",
+        })["link"]
+        with self.open("guest", path=self.path, invite=fresh_default) as root_ws, \
+                self.open("guest", path=l1_path, invite=fresh_lesson["token"]) as lesson_ws:
+            state(root_ws)
+            state(lesson_ws)
+            self.teacher.call(f"/api/students/{student_id}/archive", {})
+            for ws in (root_ws, lesson_ws):
+                err = receive(ws, lambda f: f["type"] == "error")
+                self.assertEqual((err["status"], err.get("code")), (403, "link_revoked"))
+                with self.assertRaises(ConnectionClosed):
+                    ws.recv(timeout=2)
