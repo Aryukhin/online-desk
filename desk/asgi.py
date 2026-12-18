@@ -140,9 +140,10 @@ class LiveBoard:
             except ApiError as error:
                 if error.status in (401, 403, 404, 408) or reply is None:
                     raise
-                await self.outbox.put({
-                    "type": "ack", "reply": reply, "status": error.status, "message": str(error),
-                })
+                ack = {"type": "ack", "reply": reply, "status": error.status, "message": str(error)}
+                if error.code:
+                    ack["code"] = error.code
+                await self.outbox.put(ack)
             else:
                 if reply is not None:
                     await self.outbox.put({"type": "ack", "reply": reply, "result": result})
@@ -241,7 +242,10 @@ class DeskASGI:
                 await send({"type": "websocket.close", "code": 1008})
         except ApiError as error:
             with suppress(OSError):
-                await client.send_json({"type": "error", "status": error.status, "message": str(error)})
+                frame = {"type": "error", "status": error.status, "message": str(error)}
+                if error.code:
+                    frame["code"] = error.code
+                await client.send_json(frame)
                 await send({"type": "websocket.close", "code": 1008})
         finally:
             self.listeners[board].remove(changed)

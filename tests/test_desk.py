@@ -114,11 +114,14 @@ class DeskTests(unittest.TestCase):
     def redo(self, client=None):
         return self.op({"id": identity(), "kind": "redo"}, client)
 
-    def assert_http(self, status, action):
+    def assert_http(self, status, action, code=None):
         with self.assertRaises(HTTPError) as error:
             action()
         self.assertEqual(error.exception.code, status)
+        body = error.exception.read()
         error.exception.close()
+        if code is not None:
+            self.assertEqual(json.loads(body).get("code"), code)
 
     def test_round_trip_restart_and_restore(self):
         values = [stroke(), {"type": "text", "text": "Решить x² = 4", "x": -2, "y": 123.5, "color": "#c53947"}]
@@ -551,6 +554,165 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(self.teacher.call("/api/boards")["boards"], [])
         self.assert_http(404, lambda: self.sync(self.teacher))
         self.assert_http(403, lambda: self.sync(self.guest))
+
+    def test_guest_links_crud_scope_mode_and_isolated_revocation(self):
+        other_board = self.teacher.call("/api/boards", {"title": "Другая доска"})["id"]
+        other_lesson = self.teacher.call(f"/api/boards/{other_board}/lessons", {
+            "title": "Чужое занятие", "day": "2026-12-10",
+        })["id"]
+        lesson1 = self.teacher.call(self.path + "/lessons", {"title": "Дроби", "day": "2026-12-11"})["id"]
+        lesson2 = self.teacher.call(self.path + "/lessons", {"title": "Уравнения", "day": "2026-12-12"})["id"]
+        l1_path = "/api/boards/" + lesson1
+        l2_path = "/api/boards/" + lesson2
+
+        # Upload an image asset on lesson1 and root so viewers can fetch existing assets.
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+            b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+        def upload_asset(client, board_path):
+            headers = {"X-Desk-Client": client.actor, "Content-Type": "image/png"}
+            if client.token:
+                headers["Authorization"] = "Bearer " + client.token
+            req = Request(self.base + board_path + "/assets", data=png_bytes, headers=headers)
+            with client.http.open(req, timeout=5) as response:
+                return json.load(response)["asset"]
+
+        def fetch_asset(client, board_path, asset_id):
+            headers = {"X-Desk-Client": client.actor}
+            if client.token:
+                headers["Authorization"] = "Bearer " + client.token
+            req = Request(self.base + board_path + "/assets/" + asset_id, headers=headers)
+            with client.http.open(req, timeout=5) as response:
+                return response.read()
+
+        root_asset = upload_asset(self.teacher, self.path)
+        l1_asset = upload_asset(self.teacher, l1_path)
+
+        # GET /invite is teacher-only and lists the default board/edit link.
+        self.assert_http(403, lambda: self.guest.call(self.path + "/invite"))
+        initial_links = self.teacher.call(self.path + "/invite")["links"]
+        self.assertEqual(initial_links, [{
+            "id": "default", "scope": "board", "lesson": None, "mode": "edit", "token": self.token,
+        }])
+
+        # Invalid create/rotate/revoke payloads are rejected.
+        for bad in (
+            {"action": "create", "scope": "board", "lesson": lesson1, "mode": "view"},
+            {"action": "create", "scope": "lesson", "lesson": None, "mode": "view"},
+            {"action": "create", "scope": "lesson", "lesson": self.board, "mode": "view"},
+            {"action": "create", "scope": "lesson", "lesson": other_lesson, "mode": "view"},
+            {"action": "create", "scope": "invalid", "mode": "view"},
+            {"action": "create", "scope": "board", "mode": "admin"},
+            {"action": "unknown"},
+            {"extra": 1},
+        ):
+            self.assert_http(400, lambda payload=bad: self.teacher.call(self.path + "/invite", payload))
+        self.assert_http(404, lambda: self.teacher.call(self.path + "/invite", {"action": "rotate", "id": identity()}))
+        self.assert_http(404, lambda: self.teacher.call(self.path + "/invite", {"action": "revoke", "id": identity()}))
+
+        # Create all 3 additional combinations: board/view, lesson/edit, lesson/view.
+        board_view = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "board", "lesson": None, "mode": "view",
+        })["link"]
+        lesson_edit = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "lesson", "lesson": lesson1, "mode": "edit",
+        })["link"]
+        lesson_view = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "lesson", "lesson": lesson1, "mode": "view",
+        })["link"]
+        self.assertEqual(len(self.teacher.call(self.path + "/invite")["links"]), 4)
+
+        bv_client = Client(self.base, board_view["token"])
+        le_client = Client(self.base, lesson_edit["token"])
+        lv_client = Client(self.base, lesson_view["token"])
+
+        # Verify scope & mode exposed in guest sync states.
+        self.assertEqual((self.sync(self.guest)["scope"], self.sync(self.guest)["mode"]), ("board", "edit"))
+        bv_state = bv_client.call(self.path + "/sync")
+        self.assertEqual((bv_state["scope"], bv_state["mode"]), ("board", "view"))
+        self.assertEqual((bv_client.call(l1_path + "/sync")["scope"], bv_client.call(l1_path + "/sync")["mode"]), ("board", "view"))
+        le_state = le_client.call(l1_path + "/sync")
+        self.assertEqual((le_state["scope"], le_state["mode"]), ("lesson", "edit"))
+        lv_state = lv_client.call(l1_path + "/sync")
+        self.assertEqual((lv_state["scope"], lv_state["mode"]), ("lesson", "view"))
+
+        # Lesson-only links filter GET /lessons to ONLY that lesson and reject root, sibling, and future lessons.
+        self.assertEqual([item["id"] for item in le_client.call(l1_path + "/lessons")["lessons"]], [lesson1])
+        self.assertEqual([item["id"] for item in lv_client.call(l1_path + "/lessons")["lessons"]], [lesson1])
+        future_lesson = self.teacher.call(self.path + "/lessons", {"title": "Будущий урок", "day": "2026-12-13"})["id"]
+        future_path = "/api/boards/" + future_lesson
+        unrelated_paths = (f"/api/boards/{other_board}", f"/api/boards/{other_lesson}", f"/api/boards/{identity()}")
+        for client in (le_client, lv_client):
+            for forbidden in (self.path, l2_path, future_path):
+                self.assert_http(403, lambda c=client, p=forbidden: c.call(p + "/sync"), code="scope_denied")
+                self.assert_http(403, lambda c=client, p=forbidden: c.call(p + "/lessons"), code="scope_denied")
+                self.assert_http(403, lambda c=client, p=forbidden: c.call(p + "/operation", put(stroke())), code="scope_denied")
+                self.assert_http(403, lambda c=client, p=forbidden: c.call(p + "/preview", {"id": identity(), "item": stroke()}), code="scope_denied")
+                self.assert_http(403, lambda c=client, p=forbidden: c.call(p + "/presence", {"cursor": [1, 2]}), code="scope_denied")
+            self.assert_http(403, lambda c=client: fetch_asset(c, self.path, root_asset), code="scope_denied")
+            self.assert_http(403, lambda c=client: upload_asset(c, self.path), code="scope_denied")
+        for client in (self.guest, bv_client, le_client, lv_client):
+            for forbidden in unrelated_paths:
+                self.assert_http(403, lambda c=client, p=forbidden: c.call(p + "/sync"), code="scope_denied")
+
+        # Lesson-only edit link CAN write on lesson1, and board/view can read future lessons.
+        self.assertEqual(le_client.call(l1_path + "/operation", put(stroke("#14795c")))["status"], "applied")
+        self.assertEqual(bv_client.call(future_path + "/sync")["objects"], [])
+
+        # View-only links reject writes, previews, asset uploads, and persisted presence before side effects.
+        box = {"left": 10, "top": 20, "right": 500, "bottom": 400}
+        for client, bpath, existing_asset in ((bv_client, self.path, root_asset), (lv_client, l1_path, l1_asset)):
+            before_count = len(self.teacher.call(bpath + "/sync")["objects"])
+            self.assert_http(403, lambda c=client, p=bpath: c.call(p + "/operation", put(stroke())))
+            self.assert_http(403, lambda c=client, p=bpath: c.call(p + "/operation", {"id": identity(), "kind": "undo"}))
+            self.assert_http(403, lambda c=client, p=bpath: c.call(p + "/preview", {"id": identity(), "item": stroke()}))
+            self.assert_http(403, lambda c=client, p=bpath: upload_asset(c, p))
+            self.assert_http(403, lambda c=client, p=bpath: c.call(p + "/presence", {"cursor": [99, 99], "save_view": box}))
+            self.assert_http(403, lambda c=client, p=bpath: c.call(p + "/presence", {
+                "cursor": [88, 88], "follow": {"id": identity(), **box},
+            }))
+            teacher_check = self.teacher.call(bpath + "/sync")
+            self.assertEqual(len(teacher_check["objects"]), before_count)
+            self.assertEqual(teacher_check["previews"], [])
+            self.assertNotIn("view", teacher_check)
+            self.assertEqual(teacher_check["cursors"], [])
+            # Allowed read-only operations: asset GET and ephemeral cursor/laser presence.
+            self.assertEqual(fetch_asset(client, bpath, existing_asset), png_bytes)
+            client.call(bpath + "/presence", {"cursor": [15, 25], "laser": [[15, 25], [30, 40]]})
+            live = self.teacher.call(bpath + "/sync")
+            self.assertEqual(live["cursors"], [{"role": "guest", "point": [15, 25]}])
+            self.assertEqual(live["lasers"], [{"role": "guest", "points": [[15, 25], [30, 40]]}])
+
+        # Blocked HTTP long-poll wakes immediately with 403 on targeted revocation, while unrelated link survives.
+        lv_init = lv_client.call(l1_path + "/sync")
+        le_init = le_client.call(l1_path + "/sync")
+        lv_wait_url = l1_path + f"/sync?after={lv_init['cursor']}&live={lv_init['live']}"
+        le_wait_url = l1_path + f"/sync?after={le_init['cursor']}&live={le_init['live']}"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lv_future = pool.submit(lv_client.call, lv_wait_url)
+            le_future = pool.submit(le_client.call, le_wait_url)
+            time.sleep(0.05)
+            self.teacher.call(self.path + "/invite", {"action": "revoke", "id": lesson_view["id"]})
+            self.assert_http(403, lambda: lv_future.result(timeout=2), code="link_revoked")
+            self.assertEqual(le_future.result(timeout=2)["scope"], "lesson")
+
+        # Rotating one extra link invalidates only its old token; default and other links survive.
+        rotated = self.teacher.call(self.path + "/invite", {"action": "rotate", "id": board_view["id"]})["link"]
+        self.assert_http(403, lambda: bv_client.call(self.path + "/sync"), code="link_revoked")
+        self.assertEqual(Client(self.base, rotated["token"]).call(self.path + "/sync")["mode"], "view")
+        self.assertEqual(self.sync(self.guest)["scope"], "board")
+        self.assertEqual(le_client.call(l1_path + "/sync")["scope"], "lesson")
+
+        # Revoking default rotates root invite while extra links survive.
+        revoked_default = self.teacher.call(self.path + "/invite", {"action": "revoke", "id": "default"})
+        self.assertNotEqual(revoked_default["invite"], self.token)
+        self.assert_http(403, lambda: self.sync(self.guest), code="link_revoked")
+        self.assert_http(403, lambda: self.guest.call(unrelated_paths[0] + "/sync"), code="link_revoked")
+        self.assertEqual(Client(self.base, revoked_default["invite"]).call(self.path + "/sync")["scope"], "board")
+        self.assertEqual(le_client.call(l1_path + "/sync")["scope"], "lesson")
 
 
 if __name__ == "__main__":

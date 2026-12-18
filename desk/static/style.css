@@ -635,7 +635,37 @@ button.plan-topic:hover:not(:disabled) { background: none; }
 .self-study-card-materials { display: grid; gap: 10px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
 .self-study-card-materials h3 { margin: 0; font-size: 1.02rem; }
 #self-study-lib-file-status:empty, #self-study-topic-file-status:empty { display: none; }
+.readonly-badge {
+  display: inline-flex; flex: none; align-items: center; padding: 3px 9px;
+  border-radius: 999px; border: 1px solid #c5d2e6; background: #eef2f8;
+  color: #2c3e5a; font-size: .78rem; font-weight: 650; white-space: nowrap;
+}
+.assignment-warning {
+  display: grid; gap: 8px; padding: 12px; border: 1px solid #f2cc92;
+  border-radius: 10px; background: #fff7ed;
+}
+.assignment-warning p { color: #7c3f08; font-size: .9rem; }
+.assignment-revoke-option {
+  display: flex; align-items: center; gap: 8px; font-weight: 550; color: var(--ink);
+}
+.assignment-revoke-option input { width: 18px; height: 18px; flex: none; margin: 0; }
+#invite { width: min(calc(100% - 24px), 560px); max-height: 90dvh; }
+.invite-extra { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 12px; }
+.invite-extra h3 { margin: 0; font-size: 1rem; }
+.invite-create-form { padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #f8faff; }
+.invite-create-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.invite-create-fields label { display: grid; gap: 5px; min-width: 0; }
+.invite-link-card { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.invite-link-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.invite-badge {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid #cad9ff; background: var(--tint); color: #1b43b2; font-size: .78rem; font-weight: 600;
+}
+.invite-badge[data-mode="view"] { border-color: #c5d2e6; background: #eef2f8; color: #2c3e5a; }
+.invite-link-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.invite-link-actions .danger-quiet { color: var(--danger); }
 @media (max-width: 540px) {
+  .invite-create-fields { grid-template-columns: 1fr; }
   #homework-files-dialog { padding: 16px; }
   .homework-photo-gallery { grid-template-columns: repeat(auto-fill, minmax(min(100%, 124px), 1fr)); gap: 8px; }
   #self-study-route .plan-topic { gap: 12px; }

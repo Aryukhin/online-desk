@@ -36,9 +36,10 @@ function getClientId() {
 }
 
 class RequestError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = null) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -52,7 +53,7 @@ async function api(url, payload, headers = {}) {
   const response = await fetch(url, options);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new RequestError(response.status, error.error || "Сервер временно недоступен.");
+    throw new RequestError(response.status, error.error || "Сервер временно недоступен.", error.code || null);
   }
   return response.json();
 }
@@ -312,13 +313,16 @@ class Workspace {
       localWrites: 0, previewWait: 0, presenceWait: 0, cameraSaveTimer: 0,
       lastFollowId: null, cameraInitialized: false, inlineEdit: null,
       committedUndo: [], committedRedo: [], serverGrid: null, confirmed: [],
+      accessScope: "board", accessMode: "edit", readOnly: false, scopeReady: false, appliedAccessMode: null,
     });
     this.client = getClientId();
     this.writeChain = Promise.resolve();
     this.cacheChain = Promise.resolve();
   }
 
-  async connect() {
+  async initScope() {
+    if (this.scopeReady) return;
+    this.scopeReady = true;
     if (this.student) {
       const knownStudent = localStorage.getItem("desk-student");
       if (knownStudent) await this.setStudentScope(knownStudent);
@@ -328,6 +332,11 @@ class Workspace {
       this.cacheKey = key ? this.id + ":" + key : null;
       await this.loadQueue();
     }
+  }
+
+  async connect() {
+    await this.initScope();
+    if (this.stopped) return;
     this.socket = new BoardSocket(this.endpoint + "/ws", () => this.buildHello(), {
       state: (state, current) => this.receiveState(state, current),
       offline: () => void this.onDisconnect(),
@@ -340,7 +349,7 @@ class Workspace {
       },
     });
     window.addEventListener("pagehide", () => {
-      if (this.shown && (this.cacheTimer || this.confirmed.length)) this.saveCache();
+      if (!this.stopped && this.shown && (this.cacheTimer || this.confirmed.length)) this.saveCache();
       this.socket.suspend();
       this.connected = false;
     });
@@ -402,8 +411,16 @@ class Workspace {
     return headers;
   }
 
-  request(action, payload) {
-    return api(this.endpoint + "/" + action, payload, this.headers());
+  async request(action, payload) {
+    try {
+      return await api(this.endpoint + "/" + action, payload, this.headers());
+    } catch (error) {
+      const fatal = error.status === 401
+        || ((this.guest || this.student) && (error.status === 403 || error.status === 404))
+        || (action === "lessons" && error.status === 404);
+      if (fatal) this.deny(error);
+      throw error;
+    }
   }
 
   async loadAsset(id) {
@@ -411,7 +428,12 @@ class Workspace {
     const cached = await storage.asset(key).catch(() => null);
     if (cached) return cached;
     const response = await fetch(this.endpoint + "/assets/" + id, { headers: this.headers() });
-    if (!response.ok) throw new RequestError(response.status, "Изображение недоступно.");
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      const error = new RequestError(response.status, data?.error || "Изображение недоступно.", data?.code || null);
+      if (response.status === 401 || response.status === 403) this.deny(error);
+      throw error;
+    }
     const blob = await response.blob();
     void storage.saveAsset(key, blob).catch(() => {});
     return blob;
@@ -429,7 +451,7 @@ class Workspace {
         signal: AbortSignal.timeout(8500),
       });
       const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new RequestError(response.status, data?.error || "Не удалось загрузить изображение.");
+      if (!response.ok) throw new RequestError(response.status, data?.error || "Не удалось загрузить изображение.", data?.code || null);
       if (typeof data?.asset !== "string" || !/^[a-f0-9]{64}$/.test(data.asset)) {
         throw new RequestError(502, "Сервер вернул неверный ответ при загрузке изображения.");
       }
@@ -463,6 +485,7 @@ class Workspace {
     const titleChanged = state.title !== this.title;
     const changed = this.accept(state, true);
     this.ready();
+    this.applyAccessMode();
     if (reconnecting) this.canvas.retryImages();
     this.applyInitialView(state.view);
     if (state.grid && state.grid !== this.serverGrid) {
@@ -497,6 +520,7 @@ class Workspace {
       if (saved && !this.shown) {
         this.accept(saved, false);
         this.ready();
+        this.applyAccessMode();
         this.applyInitialView(null);
       }
     }
@@ -539,6 +563,7 @@ class Workspace {
 
   deny(error) {
     if (![401, 403, 404, 422].includes(error.status)) return false;
+    if (this.stopped) return true;
     this.stopped = true;
     this.connected = false;
     this.hasServerBase = false;
@@ -547,16 +572,26 @@ class Workspace {
     this.resumeBoard = null;
     this.resumeIdentity = null;
     clearTimeout(this.cacheTimer);
+    clearTimeout(this.previewWait);
+    clearTimeout(this.presenceWait);
+    clearTimeout(this.cameraSaveTimer);
     this.cacheTimer = null;
+    this.previewWait = this.presenceWait = this.cameraSaveTimer = 0;
+    this.queue = [];
+    this.confirmed = [];
     this.socket?.suspend();
     this.closeInlineText();
+    this.cancelPaste();
     this.canvas?.abort();
-    if (this.cacheKey) {
-      const key = this.cacheKey;
-      void storage.forgetSnapshot(key).catch(() => {});
-      this.cacheChain = this.cacheChain
-        .catch(() => {})
-        .then(() => storage.forgetSnapshot(key))
+    const scopeDenied = error.status === 403 && error.code === "scope_denied";
+    const key = this.cacheKey;
+    const queueKey = this.scope ? this.id + ":" + this.scope : null;
+    const guestHash = this.guest && error.code === "link_revoked" ? this.scope : null;
+    if (!scopeDenied && (key || queueKey || guestHash)) {
+      const cleanup = () => storage.forgetBoardData(key, queueKey, guestHash);
+      void cleanup().catch(() => {});
+      this.cacheChain = Promise.allSettled([this.cacheChain, this.writeChain])
+        .then(cleanup)
         .catch(() => {});
     }
     if (error.status === 401 && this.student) {
@@ -610,6 +645,12 @@ class Workspace {
     this.title = state.title;
     this.root = state.root || this.root || this.id;
     this.invite = state.invite || this.invite;
+    if (this.guest) {
+      if (state.scope) this.accessScope = state.scope;
+      if (state.mode) this.accessMode = state.mode;
+      this.readOnly = this.accessMode === "view";
+      if (this.readOnly) this.queue = [];
+    }
     this.previews = state.previews || [];
     this.cursors = state.cursors || [];
     this.lasers = state.lasers || [];
@@ -648,7 +689,11 @@ class Workspace {
     this.cacheTimer = null;
     if (!this.cacheKey || this.localUnavailable || this.stopped) return;
     const key = this.cacheKey;
-    const snapshot = { title: this.title, objects: [...this.base.values()] };
+    const snapshot = {
+      title: this.title,
+      objects: [...this.base.values()],
+      ...(this.guest ? { scope: this.accessScope, mode: this.accessMode } : {}),
+    };
     const confirmed = this.confirmed.splice(0);
     this.cacheChain = this.cacheChain.then(() => {
       if (this.stopped) return;
@@ -710,6 +755,55 @@ class Workspace {
       asset: (id) => this.loadAsset(id),
     });
     this.wire();
+    this.applyAccessMode();
+  }
+
+  applyAccessMode() {
+    if (!this.shown) return;
+    const readOnly = this.readOnly;
+    const modeKey = `${this.accessScope}:${readOnly ? "view" : "edit"}`;
+    if (this.appliedAccessMode === modeKey) return;
+    this.appliedAccessMode = modeKey;
+    el("workspace").classList.toggle("read-only", readOnly);
+    show("readonly-badge", readOnly);
+    show("board-lessons", !(this.guest && this.accessScope === "lesson"));
+    const gestures = el("navigation-gestures");
+    gestures.hidden = readOnly;
+    gestures.disabled = readOnly;
+    for (const button of document.querySelectorAll("[data-tool][aria-pressed]")) {
+      const allowed = !readOnly || button.dataset.tool === "hand" || button.dataset.tool === "laser";
+      button.hidden = !allowed;
+      button.disabled = !allowed;
+    }
+    el("add-image").hidden = readOnly;
+    el("add-image").disabled = readOnly;
+    for (const selector of [".shape-row", ".tool-options", ".tool-row.actions"]) {
+      const section = document.querySelector("#tool-tray " + selector);
+      if (!section) continue;
+      section.hidden = readOnly;
+      for (const control of section.querySelectorAll("button, input, select")) {
+        if (readOnly) control.disabled = true;
+      }
+    }
+    if (!readOnly) {
+      for (const control of document.querySelectorAll(
+        "#tool-tray .shape-row button, #tool-tray .tool-options button, #tool-tray .tool-options input, #tool-tray .tool-options select, #undo, #redo",
+      )) {
+        control.disabled = false;
+      }
+      this.canvas?.emitSelection();
+      el("paste-selection").disabled = !this.boardClipboard;
+    } else {
+      this.closeInlineText();
+      this.cancelPaste();
+    }
+    if (this.canvas) {
+      this.canvas.setReadOnly(readOnly);
+      const active = this.canvas.tool;
+      for (const button of document.querySelectorAll("[data-tool][aria-pressed]")) {
+        button.setAttribute("aria-pressed", String(button.dataset.tool === active));
+      }
+    }
   }
 
   renderParticipants() {
@@ -841,7 +935,7 @@ class Workspace {
   }
 
   record(kind, fields = {}) {
-    if (this.stopped) return false;
+    if (this.stopped || this.readOnly) return false;
     if (kind === "batch" && fields.ops.length > MAX_BATCH_OBJECTS) {
       notice("За один раз можно изменить до " + MAX_BATCH_OBJECTS + " объектов. Уменьшите выделение.");
       return false;
@@ -877,7 +971,7 @@ class Workspace {
   }
 
   async flush() {
-    if (this.saving || this.stopped || !this.connected) return;
+    if (this.saving || this.stopped || !this.connected || this.readOnly) return;
     this.saving = true;
     let retry = false;
     try {
@@ -964,7 +1058,7 @@ class Workspace {
   }
 
   preview(id, item) {
-    if (this.stopped) return;
+    if (this.stopped || this.readOnly) return;
     this.activePreview = { id, item };
     if (this.connected && !this.previewWait) this.previewWait = setTimeout(() => this.sendPreview(), 16);
   }
@@ -973,7 +1067,7 @@ class Workspace {
     clearTimeout(this.previewWait);
     this.previewWait = 0;
     const current = this.activePreview;
-    if (!current || !this.connected || this.stopped) return;
+    if (!current || !this.connected || this.stopped || this.readOnly) return;
     const { id, item } = current;
     const points = item.type === "stroke" ? item.points : null;
     const sent = this.sentPreview;
@@ -1007,6 +1101,7 @@ class Workspace {
   }
 
   openInlineText(point, item) {
+    if (this.stopped || this.readOnly) return;
     this.closeInlineText();
     const box = el("inline-editor");
     const area = el("inline-text");
@@ -1030,7 +1125,7 @@ class Workspace {
   }
 
   commitInlineText() {
-    if (!this.inlineEdit) return;
+    if (!this.inlineEdit || this.readOnly) return;
     const { point, item, size, color } = this.inlineEdit;
     const text = el("inline-text").value.trim();
     this.closeInlineText();
@@ -1051,6 +1146,7 @@ class Workspace {
   }
 
   eraseIds(ids) {
+    if (this.readOnly) return;
     const items = ids
       .map((id) => this.canvas.objects.get(id))
       .filter((item) => item && !isPinnedImage(item.value));
@@ -1065,6 +1161,7 @@ class Workspace {
   }
 
   copySelection() {
+    if (this.readOnly) return false;
     const values = [...this.canvas.objects.values()]
       .filter(item => this.canvas.selection.has(item.id) && item.value.type !== "image")
       .map(item => item.value);
@@ -1080,7 +1177,7 @@ class Workspace {
   }
 
   startPaste() {
-    if (!this.boardClipboard) return;
+    if (this.readOnly || !this.boardClipboard) return;
     this.pasting = true;
     el("paste-selection").setAttribute("aria-pressed", "true");
     notice("Нажмите на доску в месте вставки. Esc — отмена.");
@@ -1092,7 +1189,7 @@ class Workspace {
   }
 
   placeCopy(point) {
-    if (!this.pasting || this.stopped) return false;
+    if (this.readOnly || !this.pasting || this.stopped) return false;
     this.cancelPaste();
     const { values, origin } = this.boardClipboard;
     const ops = values.map(value => ({
@@ -1119,6 +1216,7 @@ class Workspace {
   }
 
   recolorSelection(color) {
+    if (this.readOnly) return;
     const items = [...this.canvas.selection]
       .map((id) => this.canvas.objects.get(id))
       .filter((item) => item && item.value.type !== "image" && item.value.color !== color);
@@ -1135,7 +1233,7 @@ class Workspace {
   }
 
   async insertImageFile(file) {
-    if (!file || !file.type.startsWith("image/")) return;
+    if (this.readOnly || !file || !file.type.startsWith("image/")) return;
     notice("Подготовка изображения…");
     try {
       const { src, w, h } = await compressImage(file);
@@ -1165,11 +1263,15 @@ class Workspace {
       active: this.id,
     }, notice);
     el("board-notes").onclick = () => school.editNotes({ id: this.id, title: this.title }, notice);
-    el("board-assignment").onclick = () => school.assign(this.id, notice);
+    el("board-assignment").onclick = () => school.assign(this.id, notice, (result) => {
+      if (result?.invite) this.invite = result.invite;
+      if (result?.revokedGuestLinks) notice("Гостевые ссылки отключены.");
+    });
     el("board-homework").onclick = () => school.openHomework(this.id, this.student, notice);
     const tools = [...document.querySelectorAll("[data-tool][aria-pressed]")];
     const colors = [...document.querySelectorAll("[data-color]")];
     const setTool = (tool) => {
+      if (this.readOnly && tool !== "hand" && tool !== "laser") return;
       this.closeInlineText();
       this.canvas.setTool(tool);
       for (const button of tools) button.setAttribute("aria-pressed", button.dataset.tool === tool);
@@ -1197,6 +1299,7 @@ class Workspace {
     this.canvas.setNavigationGestures(localStorage.getItem("desk-navigation-gestures") === "1");
     gestures.setAttribute("aria-pressed", String(this.canvas.navigationGestures));
     gestures.onclick = () => {
+      if (this.readOnly) return;
       const enabled = !this.canvas.navigationGestures;
       this.canvas.setNavigationGestures(enabled);
       gestures.setAttribute("aria-pressed", String(enabled));
@@ -1258,21 +1361,21 @@ class Workspace {
     };
 
     // Image insert via button, paste, drag-drop
-    el("add-image").onclick = () => el("image-file").click();
+    el("add-image").onclick = () => { if (!this.readOnly) el("image-file").click(); };
     el("image-file").onchange = (event) => {
       const file = event.target.files?.[0];
       event.target.value = "";
-      if (file) void this.insertImageFile(file);
+      if (file && !this.readOnly) void this.insertImageFile(file);
     };
     this.onCopy = (event) => {
-      if (this.stopped || document.querySelector("dialog[open]") || this.inlineEdit
+      if (this.stopped || this.readOnly || document.querySelector("dialog[open]") || this.inlineEdit
           || event.target.closest("input, textarea, [contenteditable]") || getSelection()?.toString()) return;
       if (!this.copySelection()) return;
       event.preventDefault();
       event.clipboardData?.setData(BOARD_CLIPBOARD_TYPE, this.boardClipboard.marker);
     };
     this.onPaste = (event) => {
-      if (this.stopped || document.querySelector("dialog[open]") || this.inlineEdit
+      if (this.stopped || this.readOnly || document.querySelector("dialog[open]") || this.inlineEdit
           || event.target.closest("input, textarea, [contenteditable]")) return;
       const data = event.clipboardData;
       const image = [...(data?.items || [])].find(item => item.type.startsWith("image/"));
@@ -1290,6 +1393,7 @@ class Workspace {
     stage.addEventListener("dragover", (event) => { event.preventDefault(); });
     stage.addEventListener("drop", (event) => {
       event.preventDefault();
+      if (this.readOnly) return;
       const file = [...(event.dataTransfer?.files || [])].find((f) => f.type.startsWith("image/"));
       if (file) void this.insertImageFile(file);
     });
@@ -1364,19 +1468,21 @@ class Workspace {
       if (event.code === "Space" && !event.target.matches("button, a")) {
         this.canvas.space = true;
         event.preventDefault();
-      } else if ((event.ctrlKey || event.metaKey) && event.code === "KeyZ") {
+      } else if (!this.readOnly && (event.ctrlKey || event.metaKey) && event.code === "KeyZ") {
         event.preventDefault();
         if (!event.repeat) this.record(event.shiftKey ? "redo" : "undo");
-      } else if ((event.ctrlKey || event.metaKey) && event.code === "KeyY") {
+      } else if (!this.readOnly && (event.ctrlKey || event.metaKey) && event.code === "KeyY") {
         event.preventDefault();
         if (!event.repeat) this.record("redo");
       } else if (!event.ctrlKey && !event.metaKey && !event.altKey) {
-        const shortcuts = {
-          KeyP: "pen", KeyM: "highlighter", KeyE: "eraser", KeyT: "text",
-          KeyV: "select", KeyH: "hand", KeyL: "laser",
-        };
+        const shortcuts = this.readOnly
+          ? { KeyH: "hand", KeyL: "laser" }
+          : {
+            KeyP: "pen", KeyM: "highlighter", KeyE: "eraser", KeyT: "text",
+            KeyV: "select", KeyH: "hand", KeyL: "laser",
+          };
         if (shortcuts[event.code]) setTool(shortcuts[event.code]);
-        if (event.key === "Delete" || event.key === "Backspace") this.removeSelection();
+        if (!this.readOnly && (event.key === "Delete" || event.key === "Backspace")) this.removeSelection();
         if (event.key === "Escape") {
           this.cancelPaste();
           this.closeInlineText();
@@ -1401,26 +1507,183 @@ class Workspace {
   }
 
   wireInvite() {
+    let lessonMap = new Map();
+    let inviteRequest = 0;
+
     const refreshLink = () => {
       el("invite-link").value = location.origin + "/join/" + (this.root || this.id) + "#" + this.invite;
     };
+
+    const linkUrl = (link) => (link.scope === "lesson" && link.lesson
+      ? location.origin + "/join/" + link.lesson + "?lesson=1#" + link.token
+      : location.origin + "/join/" + (this.root || this.id) + "#" + link.token);
+
+    const formatLesson = (lesson) => {
+      if (!lesson) return "Выбранное занятие";
+      const day = lesson.day ? new Date(lesson.day + "T12:00").toLocaleDateString("ru") : "";
+      return day ? `${lesson.title} · ${day}` : lesson.title;
+    };
+
+    const syncLessonField = () => {
+      const lessonScope = el("invite-scope").value === "lesson";
+      const hasLessons = el("invite-lesson").options.length > 0;
+      show("invite-lesson-wrap", lessonScope);
+      show("invite-lesson-empty", lessonScope && !hasLessons);
+      el("invite-lesson").hidden = !hasLessons;
+      el("invite-lesson").disabled = !hasLessons;
+      el("invite-create").disabled = lessonScope && !hasLessons;
+    };
+
+    const copyText = async (url, input) => {
+      try {
+        await navigator.clipboard.writeText(url);
+        feedback("invite-feedback", "Ссылка скопирована.");
+      } catch {
+        input.select();
+        feedback("invite-feedback", "Ссылка выделена. Скопируйте её вручную.");
+      }
+    };
+
+    const renderExtraLinks = (links) => {
+      const primary = links.find((item) => item.id === "default");
+      if (primary) {
+        this.invite = primary.token;
+        refreshLink();
+      }
+      const extras = links.filter((item) => item.id !== "default");
+      if (!extras.length) {
+        const empty = document.createElement("p");
+        empty.textContent = "Дополнительных ссылок пока нет.";
+        el("invite-links-list").replaceChildren(empty);
+        return;
+      }
+      el("invite-links-list").replaceChildren(...extras.map((link) => {
+        const card = document.createElement("article");
+        card.className = "invite-link-card";
+        card.dataset.linkId = link.id;
+        card.dataset.linkScope = link.scope;
+        card.dataset.linkMode = link.mode;
+        const meta = document.createElement("div");
+        meta.className = "invite-link-meta";
+        const scopeBadge = document.createElement("span");
+        scopeBadge.className = "invite-badge";
+        scopeBadge.textContent = link.scope === "lesson"
+          ? "Занятие: " + formatLesson(lessonMap.get(link.lesson))
+          : "Вся доска";
+        const modeBadge = document.createElement("span");
+        modeBadge.className = "invite-badge";
+        modeBadge.dataset.mode = link.mode;
+        modeBadge.textContent = link.mode === "view" ? "Только просмотр" : "Редактирование";
+        meta.append(scopeBadge, modeBadge);
+
+        const urlInput = document.createElement("input");
+        urlInput.type = "url";
+        urlInput.readOnly = true;
+        urlInput.value = linkUrl(link);
+        urlInput.setAttribute("aria-label", "Дополнительная ссылка");
+
+        const actions = document.createElement("div");
+        actions.className = "invite-link-actions";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "small";
+        copyBtn.textContent = "Копировать";
+        copyBtn.onclick = () => void copyText(urlInput.value, urlInput);
+
+        const rotateBtn = document.createElement("button");
+        rotateBtn.type = "button";
+        rotateBtn.className = "small";
+        rotateBtn.textContent = "Обновить";
+        rotateBtn.onclick = async () => {
+          rotateBtn.disabled = revokeBtn.disabled = true;
+          try {
+            const { links: next } = await this.request("invite", { action: "rotate", id: link.id });
+            renderExtraLinks(next);
+            feedback("invite-feedback", "Ссылка заменена.");
+          } catch (error) {
+            feedback("invite-feedback", error.status ? error.message : "Нет связи с сервером.");
+          } finally {
+            rotateBtn.disabled = revokeBtn.disabled = false;
+          }
+        };
+
+        const revokeBtn = document.createElement("button");
+        revokeBtn.type = "button";
+        revokeBtn.className = "small danger-quiet";
+        revokeBtn.textContent = "Отключить";
+        revokeBtn.onclick = async () => {
+          rotateBtn.disabled = revokeBtn.disabled = true;
+          try {
+            const { links: next } = await this.request("invite", { action: "revoke", id: link.id });
+            renderExtraLinks(next);
+            feedback("invite-feedback", "Ссылка отключена.");
+          } catch (error) {
+            feedback("invite-feedback", error.status ? error.message : "Нет связи с сервером.");
+            rotateBtn.disabled = revokeBtn.disabled = false;
+          }
+        };
+
+        actions.append(copyBtn, rotateBtn, revokeBtn);
+        card.append(meta, urlInput, actions);
+        return card;
+      }));
+    };
+
+    const loadInviteData = async () => {
+      const current = ++inviteRequest;
+      try {
+        const [inviteData, lessonData] = await Promise.all([
+          this.request("invite"),
+          this.request("lessons"),
+        ]);
+        if (current !== inviteRequest || !el("invite").open) return;
+        const rootId = inviteData.root || lessonData.root || this.root || this.id;
+        this.root = rootId;
+        const separate = lessonData.lessons.filter((item) => item.id !== rootId);
+        lessonMap = new Map(separate.map((item) => [item.id, item]));
+        el("invite-lesson").replaceChildren(...separate.map((item) => new Option(formatLesson(item), item.id)));
+        if (lessonMap.has(this.id)) el("invite-lesson").value = this.id;
+        syncLessonField();
+        renderExtraLinks(inviteData.links || []);
+      } catch (error) {
+        if (current === inviteRequest && el("invite").open) {
+          feedback("invite-feedback", error.status ? error.message : "Нет связи с сервером.");
+        }
+      }
+    };
+
+    el("invite-scope").onchange = syncLessonField;
+    el("invite-create-form").onsubmit = async (event) => {
+      event.preventDefault();
+      const scope = el("invite-scope").value;
+      const mode = el("invite-mode").value;
+      const lesson = scope === "lesson" ? el("invite-lesson").value : null;
+      if (scope === "lesson" && !lesson) return;
+      el("invite-create").disabled = true;
+      try {
+        const { links } = await this.request("invite", { action: "create", scope, mode, lesson });
+        renderExtraLinks(links);
+        feedback("invite-feedback", "Ссылка создана.");
+      } catch (error) {
+        feedback("invite-feedback", error.status ? error.message : "Нет связи с сервером.");
+      } finally {
+        syncLessonField();
+      }
+    };
+
     el("share").onclick = () => {
       if (!this.invite) return notice("Ссылка появится после подключения к серверу.");
       refreshLink();
       feedback("invite-feedback", "");
       show("invite-confirm", false);
+      el("invite-scope").value = "board";
+      el("invite-mode").value = "view";
+      syncLessonField();
       el("invite").showModal();
+      void loadInviteData();
     };
     el("invite-close").onclick = () => el("invite").close();
-    el("invite-copy").onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(el("invite-link").value);
-        feedback("invite-feedback", "Ссылка скопирована.");
-      } catch {
-        el("invite-link").select();
-        feedback("invite-feedback", "Ссылка выделена. Скопируйте её вручную.");
-      }
-    };
+    el("invite-copy").onclick = () => void copyText(el("invite-link").value, el("invite-link"));
     el("invite-rotate").onclick = () => {
       show("invite-confirm");
       feedback("invite-feedback", "Ученику понадобится новая ссылка, даже если его вкладка уже открыта.");
@@ -1428,9 +1691,10 @@ class Workspace {
     el("invite-confirm").onclick = async () => {
       el("invite-confirm").disabled = true;
       try {
-        const { invite } = await this.request("invite", {});
-        this.invite = invite;
+        const result = await this.request("invite", {});
+        this.invite = result.invite;
         refreshLink();
+        if (result.links) renderExtraLinks(result.links);
         show("invite-confirm", false);
         feedback("invite-feedback", "Ссылка заменена.");
       } catch (error) {
@@ -1475,8 +1739,14 @@ async function start() {
     return;
   }
   const workspace = new Workspace(id, student ? "student" : guest ? "guest" : "teacher", token);
+  await workspace.initScope();
   if (!new URLSearchParams(location.search).has("lesson") && navigator.onLine) {
-    const catalog = await workspace.request("lessons").catch(() => null);
+    let catalog = null;
+    try {
+      catalog = await workspace.request("lessons");
+    } catch {
+      if (workspace.stopped) return;
+    }
     const latest = catalog?.lessons[0]?.id;
     if (catalog?.root === id && latest && latest !== id) {
       location.replace(lessonUrl(latest, student, guest, token));

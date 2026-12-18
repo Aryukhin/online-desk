@@ -1,4 +1,4 @@
-DATABASE_VERSION = 11
+DATABASE_VERSION = 12
 
 SCHOOL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -199,5 +199,18 @@ MIGRATIONS = {
                 )
               )
         );
+    """,
+    12: """
+        CREATE TABLE guest_links (
+            id TEXT PRIMARY KEY,
+            board TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+            lesson TEXT REFERENCES lessons(id) ON DELETE CASCADE,
+            mode TEXT NOT NULL CHECK(mode IN ('edit', 'view')),
+            token TEXT NOT NULL UNIQUE,
+            created INTEGER NOT NULL,
+            CHECK(lesson IS NULL OR lesson != board)
+        );
+        CREATE INDEX guest_links_board ON guest_links(board, created);
+        CREATE INDEX boards_invite ON boards(invite);
     """,
 }

@@ -279,6 +279,7 @@
       <div class="board-heading">
         <h1 id="board-title">Доска</h1>
         <button id="rename" class="small quiet" type="button" title="Переименовать" aria-label="Переименовать доску">✎</button>
+        <span id="readonly-badge" class="readonly-badge" hidden>Только просмотр</span>
       </div>
       <div class="board-connection">
         <div id="status" class="status" role="status" data-state="working">Подключение…</div>
@@ -404,7 +405,7 @@
   <dialog id="invite" aria-labelledby="invite-title">
     <div class="invite-panel">
       <h2 id="invite-title">Ссылка ученику</h2>
-      <p>По ссылке можно открывать и редактировать эту доску.</p>
+      <p>Основная ссылка открывает всю доску и её занятия с правом редактирования.</p>
       <label for="invite-link">Адрес доски</label>
       <input id="invite-link" type="url" readonly>
       <p id="invite-feedback" role="status" hidden></p>
@@ -416,6 +417,32 @@
         <button id="invite-rotate" type="button" class="quiet">Заменить ссылку</button>
         <button id="invite-confirm" type="button" hidden>Отключить старую ссылку</button>
       </div>
+      <section class="invite-extra" aria-labelledby="invite-extra-title">
+        <h3 id="invite-extra-title">Дополнительные ссылки</h3>
+        <form id="invite-create-form" class="school-form invite-create-form">
+          <div class="invite-create-fields">
+            <label>Область доступа
+              <select id="invite-scope">
+                <option value="board">Вся доска и занятия</option>
+                <option value="lesson">Только выбранное занятие</option>
+              </select>
+            </label>
+            <label>Права доступа
+              <select id="invite-mode">
+                <option value="edit">Редактирование</option>
+                <option value="view">Только просмотр</option>
+              </select>
+            </label>
+          </div>
+          <div id="invite-lesson-wrap" class="school-form" hidden>
+            <label for="invite-lesson">Занятие</label>
+            <select id="invite-lesson"></select>
+            <p id="invite-lesson-empty" hidden>Сначала создайте отдельное занятие в разделе «Занятия».</p>
+          </div>
+          <button id="invite-create" type="submit" class="small">Создать ссылку</button>
+        </form>
+        <div id="invite-links-list" class="school-list"></div>
+      </section>
     </div>
   </dialog>
 
@@ -480,6 +507,13 @@
       <p>Назначенный ученик увидит эту доску в своём кабинете. Гостевая ссылка действует отдельно.</p>
       <label for="assignment-student">Выберите ученика</label>
       <select id="assignment-student"></select>
+      <div id="assignment-guest-warning" class="assignment-warning" role="status" hidden>
+        <p id="assignment-guest-warning-text"></p>
+        <label class="assignment-revoke-option">
+          <input id="assignment-revoke-links" type="checkbox">
+          <span>Отключить действующие гостевые ссылки при сохранении</span>
+        </label>
+      </div>
       <a href="/students">Управление учениками</a>
       <button id="assignment-profile" type="button" hidden>Карточка ученика</button>
       <p id="assignment-error" role="alert" class="error" hidden></p>

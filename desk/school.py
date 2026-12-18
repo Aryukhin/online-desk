@@ -150,16 +150,17 @@ class School:
 
             roots = [row["board"] for row in db.execute("SELECT board FROM board_students WHERE student=?", (student,))]
             family = []
+            revoked_digests = []
             for root in roots:
                 family.extend(self.store.board_family(db, root))
-                db.execute("UPDATE boards SET invite=? WHERE id=?", (secrets.token_urlsafe(32), root))
+                _, digests = self.store.revoke_all_guest_links(db, root)
+                revoked_digests.extend(digests)
             db.execute("""UPDATE students SET archived=1,password=NULL,enrollment=NULL,enrollment_until=NULL,
                           phone=NULL,telegram_chat=NULL,whatsapp_phone=NULL,reminder_channel='off' WHERE id=?""",
                        (student,))
             for table in ("student_sessions", "password_reset_requests", "telegram_enrollment", "phone_challenges"):
                 db.execute(f"DELETE FROM {table} WHERE student=?", (student,))
-        for board in family:
-            self.app.evict_students(board)
+        self.app.evict_family(family, evict_students=True, keep_student=None, guest_digests=revoked_digests)
         return self.app.json({})
 
     def profile(self, request, student, method):
@@ -348,8 +349,8 @@ class School:
             else:
                 response = self.homework(db, board, assigned, teacher, method, data)
         if evict is not None:
-            for member in family:
-                self.app.evict_students(member, evict[0])
+            keep_student, guest_digests = evict
+            self.app.evict_family(family, evict_students=True, keep_student=keep_student, guest_digests=guest_digests)
         return response
 
     @staticmethod
@@ -362,6 +363,12 @@ class School:
     def lessons(self, db, board, method, data):
         root = board["root"]
         if method == "GET":
+            if board.get("access_scope") == "lesson":
+                row = db.execute(
+                    "SELECT l.id,l.day,b.title FROM lessons l JOIN boards b ON b.id=l.id WHERE l.id=? AND l.board=?",
+                    (board["id"], root),
+                ).fetchone()
+                return self.app.json({"root": board["id"], "lessons": [dict(row)] if row else []})
             rows = db.execute(
                 """SELECT l.id,CASE WHEN l.id!=l.board THEN l.day END AS day,
                           CASE WHEN l.id=l.board THEN 'Предыдущие материалы' ELSE b.title END AS title
@@ -381,7 +388,7 @@ class School:
             db.execute("INSERT INTO lessons VALUES (?,?,?,0)", (root, root, day))
         lesson = str(uuid.uuid4())
         now = int(time.time() * 1000)
-        db.execute("INSERT INTO boards VALUES (?,?,?,?)", (lesson, title.strip(), board["invite"], now))
+        db.execute("INSERT INTO boards VALUES (?,?,?,?)", (lesson, title.strip(), secrets.token_urlsafe(32), now))
         latest = db.execute("SELECT MAX(created) FROM lessons WHERE board=?", (root,)).fetchone()[0]
         db.execute("INSERT INTO lessons VALUES (?,?,?,?)", (lesson, root, day, max(now, latest + 1)))
         db.execute("UPDATE boards SET updated=? WHERE id=?", (now, root))
@@ -390,7 +397,13 @@ class School:
     def assignment(self, db, board, assigned, method, data):
         if method == "GET":
             students = db.execute("SELECT id,name,username FROM students WHERE archived=0 ORDER BY name,id").fetchall()
-            return self.app.json({"student": dict(assigned) if assigned else None, "students": [dict(row) for row in students]}), None
+            return self.app.json({
+                "student": dict(assigned) if assigned else None,
+                "students": [dict(row) for row in students],
+                "activeLinkCount": self.store.count_guest_links(db, board["id"]),
+            }), None
+        revoke_guest_links = data.get("revokeGuestLinks", False)
+        require(type(revoke_guest_links) is bool)
         student = data.get("student")
         if student is None and "student" in data:
             db.execute("DELETE FROM board_students WHERE board=?", (board["id"],))
@@ -403,7 +416,15 @@ class School:
                 (board["id"], student),
             )
             keep = student
-        return self.app.json({}), (keep,)
+        previous = assigned["id"] if assigned else None
+        new_invite = None
+        guest_digests = []
+        if revoke_guest_links and keep != previous:
+            new_invite, guest_digests = self.store.revoke_all_guest_links(db, board["id"])
+        result = {"revokedGuestLinks": bool(guest_digests)}
+        if new_invite is not None:
+            result["invite"] = new_invite
+        return self.app.json(result), (keep, guest_digests)
 
     def notes(self, db, board, method, data):
         row = db.execute("SELECT text,revision FROM board_notes WHERE board=?", (board["id"],)).fetchone()

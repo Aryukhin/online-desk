@@ -221,6 +221,8 @@ class SchoolTests(unittest.TestCase):
         old = self.database.parent / "v6.sqlite3"
         with closing(sqlite3.connect(self.database)) as before, closing(sqlite3.connect(old)) as db:
             before.backup(db)
+            db.execute("DROP TABLE guest_links")
+            db.execute("DROP INDEX boards_invite")
             db.execute("DROP TABLE self_study_materials")
             db.execute("DROP TABLE self_study_topics")
             db.execute("DROP TABLE self_study_tracks")
@@ -236,6 +238,7 @@ class SchoolTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM self_study_tracks").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM self_study_topics").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM self_study_materials").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM guest_links").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT student FROM board_students WHERE board=?", (self.board,)).fetchone()[0],
                              self.alice)
 
@@ -379,6 +382,99 @@ class SchoolTests(unittest.TestCase):
         self.assertEqual(after_version, future_version)
         self.assertEqual(after_schema, before_schema)
         self.assertEqual(after_rows, before_rows)
+
+    def test_migration_eleven_to_twelve_preserves_root_invite_and_ignores_lesson_copy(self):
+        old = self.database.parent / "v11.sqlite3"
+        lesson = self.teacher.call(self.path + "/lessons", {"title": "Степени", "day": "2026-12-15"})["id"]
+        root_invite = self.teacher.call(self.path + "/sync")["invite"]
+        with closing(sqlite3.connect(self.database)) as before, closing(sqlite3.connect(old)) as db:
+            before.backup(db)
+            # Simulate pre-v12 database where lesson row had a copy of root's invite.
+            db.execute("UPDATE boards SET invite=? WHERE id=?", (root_invite, lesson))
+            db.execute("DROP TABLE guest_links")
+            db.execute("DROP INDEX boards_invite")
+            db.execute("PRAGMA user_version=11")
+        with serve(old) as address:
+            teacher = Client(address)
+            teacher.call("/api/login", {"password": PASSWORD})
+            root_guest = Client(address, root_invite)
+            self.assertEqual(root_guest.call(self.path + "/sync")["scope"], "board")
+            self.assertEqual(root_guest.call(f"/api/boards/{lesson}/sync")["scope"], "board")
+            # Rotate root invite; copied invite still sitting on lesson row MUST NOT authenticate.
+            new_invite = teacher.call(self.path + "/invite", {})["invite"]
+            self.assertNotEqual(new_invite, root_invite)
+            self.assert_http(403, lambda: root_guest.call(self.path + "/sync"))
+            self.assert_http(403, lambda: root_guest.call(f"/api/boards/{lesson}/sync"))
+            # Create lesson-only link and verify cascading cleanup on lesson delete.
+            created = teacher.call(self.path + "/invite", {
+                "action": "create", "scope": "lesson", "lesson": lesson, "mode": "view",
+            })["link"]
+            self.assertEqual(Client(address, created["token"]).call(f"/api/boards/{lesson}/sync")["mode"], "view")
+            teacher.call(f"/api/boards/{lesson}/delete", {})
+            self.assertEqual(len(teacher.call(self.path + "/invite")["links"]), 1)
+        with Store(old).connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], DATABASE_VERSION)
+            self.assertEqual(db.execute("SELECT count(*) FROM guest_links").fetchone()[0], 0)
+
+    def test_assignment_guest_link_revocation_rollback_and_archive(self):
+        bob, bob_client = self.register("bob")
+        lesson = self.teacher.call(self.path + "/lessons", {"title": "Функции", "day": "2026-12-16"})["id"]
+        lesson_path = "/api/boards/" + lesson
+
+        default_token = self.teacher.call(self.path + "/sync")["invite"]
+        extra_lesson = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "lesson", "lesson": lesson, "mode": "view",
+        })["link"]
+        self.assertEqual(self.teacher.call(self.path + "/assignment")["activeLinkCount"], 2)
+
+        default_guest = Client(self.base, default_token)
+        lesson_guest = Client(self.base, extra_lesson["token"])
+        self.assertEqual(default_guest.call(self.path + "/sync")["scope"], "board")
+        self.assertEqual(lesson_guest.call(lesson_path + "/sync")["mode"], "view")
+
+        # Invalid assignment with revokeGuestLinks=True fails cleanly and preserves existing links.
+        self.assert_http(400, lambda: self.teacher.call(self.path + "/assignment", {
+            "student": identity(), "revokeGuestLinks": True,
+        }))
+        self.assert_http(400, lambda: self.teacher.call(self.path + "/assignment", {
+            "student": bob, "revokeGuestLinks": "yes",
+        }))
+        self.assertEqual(self.teacher.call(self.path + "/assignment")["student"]["id"], self.alice)
+        self.assertEqual(default_guest.call(self.path + "/sync")["scope"], "board")
+        self.assertEqual(lesson_guest.call(lesson_path + "/sync")["mode"], "view")
+
+        # Changing student WITHOUT revokeGuestLinks keeps guest links working while evicting Alice.
+        keep_result = self.teacher.call(self.path + "/assignment", {"student": bob, "revokeGuestLinks": False})
+        self.assertFalse(keep_result["revokedGuestLinks"])
+        self.assert_http(403, lambda: self.student.call(self.path + "/sync"))
+        self.assertEqual(bob_client.call(self.path + "/sync")["student"], bob)
+        self.assertEqual(default_guest.call(self.path + "/sync")["scope"], "board")
+        self.assertEqual(lesson_guest.call(lesson_path + "/sync")["mode"], "view")
+
+        # Unassigning WITH revokeGuestLinks=True atomically revokes ALL family links and wakes blocked HTTP syncs.
+        root_state = default_guest.call(self.path + "/sync")
+        lesson_state = lesson_guest.call(lesson_path + "/sync")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_root = pool.submit(default_guest.call, f"{self.path}/sync?after={root_state['cursor']}&live={root_state['live']}")
+            f_lesson = pool.submit(lesson_guest.call, f"{lesson_path}/sync?after={lesson_state['cursor']}&live={lesson_state['live']}")
+            time.sleep(0.05)
+            revoked = self.teacher.call(self.path + "/assignment", {"student": None, "revokeGuestLinks": True})
+            self.assertTrue(revoked["revokedGuestLinks"])
+            self.assertNotEqual(revoked["invite"], default_token)
+            self.assert_http(403, lambda: f_root.result(timeout=2))
+            self.assert_http(403, lambda: f_lesson.result(timeout=2))
+        self.assertEqual(self.teacher.call(self.path + "/assignment")["activeLinkCount"], 1)
+
+        # Archiving a student revokes BOTH default and extra guest links across the family.
+        self.teacher.call(self.path + "/assignment", {"student": bob})
+        extra_after = self.teacher.call(self.path + "/invite", {
+            "action": "create", "scope": "lesson", "lesson": lesson, "mode": "edit",
+        })["link"]
+        bob_default = self.teacher.call(self.path + "/sync")["invite"]
+        self.teacher.call(f"/api/students/{bob}/archive", {})
+        self.assert_http(403, lambda: Client(self.base, bob_default).call(self.path + "/sync"))
+        self.assert_http(403, lambda: Client(self.base, extra_after["token"]).call(lesson_path + "/sync"))
+        self.assertEqual(len(self.teacher.call(self.path + "/invite")["links"]), 1)
 
     def _upload_self_study_file(self, client, metadata, content, content_type=SELF_STUDY_FILE_CONTENT_TYPE,
                                 extra_headers=None, length_override=None):
@@ -1669,6 +1765,8 @@ class SchoolTests(unittest.TestCase):
                     "INSERT INTO homework_files (id,homework,attempt,name,mime,size,checksum,data) VALUES (?,?,?,?,?,?,?,?)",
                     (fid, hw, att, name, "application/pdf", len(pdf), "0" * 64, pdf),
                 )
+            db.execute("DROP TABLE IF EXISTS guest_links")
+            db.execute("DROP INDEX IF EXISTS boards_invite")
             db.execute("PRAGMA user_version=10")
             db.commit()
 

@@ -5,6 +5,7 @@ import os
 import secrets
 import sqlite3
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from .schema import DATABASE_VERSION, MIGRATIONS, SCHOOL_SCHEMA
 
 PASSWORD_MIN_LENGTH = 8
 SESSION_AGE = 30 * 86400
+DEFAULT_LINK_ID = "default"
 
 
 SCHEMA = """
@@ -153,6 +155,107 @@ class Store:
             db.execute("DELETE FROM objects WHERE board=?", (target,))
             db.execute("DELETE FROM settings WHERE key IN (?, ?)", ("view:" + target, "grid:" + target))
             db.execute("DELETE FROM boards WHERE id=?", (target,))
+
+    @staticmethod
+    def _guest_link_record(row):
+        lesson = row["lesson"]
+        return {
+            "id": row["id"],
+            "scope": "lesson" if lesson is not None else "board",
+            "lesson": lesson,
+            "mode": row["mode"],
+            "token": row["token"],
+        }
+
+    def list_guest_links(self, db, root):
+        root_row = db.execute("SELECT invite FROM boards WHERE id=?", (root,)).fetchone()
+        if root_row is None:
+            return []
+        links = [{
+            "id": DEFAULT_LINK_ID, "scope": "board", "lesson": None, "mode": "edit", "token": root_row["invite"],
+        }]
+        rows = db.execute(
+            "SELECT id,lesson,mode,token FROM guest_links WHERE board=? ORDER BY created DESC,id",
+            (root,),
+        ).fetchall()
+        links.extend(self._guest_link_record(row) for row in rows)
+        return links
+
+    @staticmethod
+    def count_guest_links(db, root):
+        if not db.execute("SELECT 1 FROM boards WHERE id=?", (root,)).fetchone():
+            return 0
+        extra = db.execute("SELECT count(*) FROM guest_links WHERE board=?", (root,)).fetchone()[0]
+        return 1 + extra
+
+    def lookup_guest_link(self, db, token):
+        row = db.execute("SELECT id,board,lesson,mode,token FROM guest_links WHERE token=?", (token,)).fetchone()
+        if row:
+            return {**self._guest_link_record(row), "board": row["board"]}
+        root = db.execute("""
+            SELECT b.id FROM boards b WHERE b.invite=? AND NOT EXISTS (
+                SELECT 1 FROM lessons l WHERE l.id=b.id AND l.board!=b.id
+            )
+        """, (token,)).fetchone()
+        if root:
+            return {
+                "id": DEFAULT_LINK_ID, "scope": "board", "lesson": None, "mode": "edit",
+                "token": token, "board": root["id"],
+            }
+        return None
+
+    def create_guest_link(self, db, root, scope, lesson, mode):
+        if scope not in ("board", "lesson") or mode not in ("edit", "view"):
+            raise ValueError("Некорректные параметры ссылки.")
+        if scope == "board":
+            if lesson is not None:
+                raise ValueError("Для ссылки на всю доску занятие не указывается.")
+        else:
+            if not lesson or not db.execute(
+                "SELECT 1 FROM lessons WHERE id=? AND board=? AND id!=?",
+                (lesson, root, root),
+            ).fetchone():
+                raise ValueError("Выберите занятие этой доски.")
+        link_id = str(uuid.uuid4())
+        token = secrets.token_urlsafe(32)
+        db.execute(
+            "INSERT INTO guest_links (id,board,lesson,mode,token,created) VALUES (?,?,?,?,?,?)",
+            (link_id, root, lesson, mode, token, int(time.time() * 1000)),
+        )
+        return {"id": link_id, "scope": scope, "lesson": lesson, "mode": mode, "token": token}
+
+    def rotate_guest_link(self, db, root, link_id=DEFAULT_LINK_ID):
+        if link_id == DEFAULT_LINK_ID:
+            row = db.execute("SELECT invite FROM boards WHERE id=?", (root,)).fetchone()
+            if row is None:
+                return None, []
+            token = secrets.token_urlsafe(32)
+            db.execute("UPDATE boards SET invite=? WHERE id=?", (token, root))
+            return {"id": DEFAULT_LINK_ID, "scope": "board", "lesson": None, "mode": "edit", "token": token}, [digest(row["invite"])]
+        row = db.execute("SELECT id,lesson,mode,token FROM guest_links WHERE board=? AND id=?", (root, link_id)).fetchone()
+        if row is None:
+            return None, []
+        token = secrets.token_urlsafe(32)
+        db.execute("UPDATE guest_links SET token=? WHERE board=? AND id=?", (token, root, link_id))
+        updated = {**self._guest_link_record(row), "token": token}
+        return updated, [digest(row["token"])]
+
+    def revoke_guest_link(self, db, root, link_id):
+        if link_id == DEFAULT_LINK_ID:
+            return self.rotate_guest_link(db, root, DEFAULT_LINK_ID)
+        row = db.execute("DELETE FROM guest_links WHERE board=? AND id=? RETURNING token", (root, link_id)).fetchone()
+        if row is None:
+            return None, []
+        return None, [digest(row["token"])]
+
+    def revoke_all_guest_links(self, db, root):
+        row = db.execute("SELECT invite FROM boards WHERE id=?", (root,)).fetchone()
+        if row is None:
+            return None, []
+        extras = db.execute("DELETE FROM guest_links WHERE board=? RETURNING token", (root,)).fetchall()
+        token = secrets.token_urlsafe(32)
+        db.execute("UPDATE boards SET invite=? WHERE id=?", (token, root))
+        return token, [digest(row["invite"]), *(digest(item["token"]) for item in extras)]
 
     def get_view(self, db, board):
         row = db.execute("SELECT value FROM settings WHERE key=?", ("view:" + board,)).fetchone()

@@ -651,10 +651,27 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     el("notes-dialog").close();
   });
 
-  async function assign(id, report) {
+  function updateAssignmentWarning() {
+    if (!assignment) return;
+    const selected = el("assignment-student").value;
+    const changed = Boolean(assignment.initialStudent) && selected !== assignment.initialStudent;
+    const warn = changed && assignment.activeLinkCount > 0;
+    show("assignment-guest-warning", warn);
+    if (warn) {
+      el("assignment-guest-warning-text").textContent = assignment.activeLinkCount === 1
+        ? "На этой доске действует гостевая ссылка — она продолжит открывать доску и её занятия, даже после смены или снятия ученика."
+        : `На этой доске действуют гостевые ссылки (${assignment.activeLinkCount}) — они продолжат открывать доску и её занятия, даже после смены или снятия ученика.`;
+    } else {
+      el("assignment-revoke-links").checked = false;
+    }
+  }
+
+  el("assignment-student").onchange = updateAssignmentWarning;
+
+  async function assign(id, report, onSaved) {
     try {
-      const { students, student } = await boardApi(id, "assignment");
-      assignment = id;
+      const { students, student, activeLinkCount = 0 } = await boardApi(id, "assignment");
+      assignment = { id, initialStudent: student?.id || "", activeLinkCount, onSaved };
       const option = (name, value) => {
         const item = node("option", name);
         item.value = value;
@@ -663,7 +680,9 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       el("assignment-student").replaceChildren(option("Без назначения", ""), ...students.map((record) =>
         option(record.name + " (" + record.username + ")", record.id)));
       if (student?.archived) el("assignment-student").append(option(student.name + " · Архив", student.id));
-      el("assignment-student").value = student?.id || "";
+      el("assignment-student").value = assignment.initialStudent;
+      el("assignment-revoke-links").checked = false;
+      updateAssignmentWarning();
       show("assignment-profile", Boolean(student));
       el("assignment-profile").onclick = () => {
         el("assignment-dialog").close();
@@ -677,8 +696,13 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   }
 
   submit("assignment-form", "assignment-error", async () => {
-    await boardApi(assignment, "assignment", { student: el("assignment-student").value || null });
+    const revokeGuestLinks = !el("assignment-guest-warning").hidden && el("assignment-revoke-links").checked;
+    const result = await boardApi(assignment.id, "assignment", {
+      student: el("assignment-student").value || null,
+      revokeGuestLinks,
+    });
     el("assignment-dialog").close();
+    assignment.onSaved?.(result);
   });
 
   const homeworkStudent = el("homework-target-student");

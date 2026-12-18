@@ -81,6 +81,7 @@ export class BoardCanvas {
     this.touchPointers = new Map();
     this.selection = new Set();
     this.space = false;
+    this.readOnly = false;
     this.setNavigationGestures(false);
     this.setTool("pen");
     this.emitSelection();
@@ -177,12 +178,25 @@ export class BoardCanvas {
     this.drawSoon(true);
   }
 
+  setReadOnly(enabled) {
+    const next = Boolean(enabled);
+    if (this.readOnly === next) return;
+    this.readOnly = next;
+    this.canvas.toggleAttribute("data-read-only", this.readOnly);
+    if (this.readOnly) {
+      this.abort();
+      this.select([]);
+      if (this.tool !== "hand" && this.tool !== "laser") this.setTool("hand");
+    }
+  }
+
   setNavigationGestures(enabled) {
     this.navigationGestures = enabled;
     this.canvas.toggleAttribute("data-navigation-gestures", enabled);
   }
 
   setTool(tool) {
+    if (this.readOnly && tool !== "hand" && tool !== "laser") tool = "hand";
     this.abort();
     this.tool = tool;
     if (tool === "pen" || tool === "highlighter") this.inkTool = tool;
@@ -997,6 +1011,7 @@ export class BoardCanvas {
   }
 
   effectiveTool(event) {
+    if (this.readOnly) return this.tool === "laser" ? "laser" : "hand";
     if (event.pointerType === "pen") {
       if (event.button === 5 || (event.buttons & 32)) return "eraser";
       if (this.tool === "select" || this.tool === "hand") return this.inkTool;
@@ -1066,7 +1081,7 @@ export class BoardCanvas {
     const pType = event.pointerType || "mouse";
     if (this.activePenId !== null && pType !== "pen") return;
     if (pType !== "pen" && this.drag && this.drag.input !== pType) return;
-    if (event.button === 0 && !this.drag
+    if (!this.readOnly && event.button === 0 && !this.drag
         && (pType !== "touch" || performance.now() - this.lastPenUp >= PALM_COOLDOWN_MS)
         && this.callbacks.place?.(this.world(this.screen(event, true)))) {
       event.preventDefault();
@@ -1112,6 +1127,14 @@ export class BoardCanvas {
 
     if (this.space || event.button === 1) {
       this.beginPan(pointer, pType, point);
+    } else if (this.readOnly) {
+      if (tool === "laser") {
+        this.localLaser = { points: [world], at: performance.now() };
+        this.drag = { kind: "laser", input: pType, pointer, points: this.localLaser.points };
+        this.callbacks.laser?.(this.localLaser.points);
+      } else {
+        this.beginPan(pointer, pType, point);
+      }
     } else if ((pType === "touch" && tool !== "select" && (this.penDetected || this.navigationGestures)) ||
         (pType === "mouse" && this.navigationGestures && (tool === "pen" || tool === "highlighter"))) {
       this.beginNavigation(pointer, pType, point, world);
@@ -1396,7 +1419,7 @@ export class BoardCanvas {
   }
 
   editText(event) {
-    if (this.tool !== "select") return;
+    if (this.readOnly || this.tool !== "select") return;
     const item = this.hit(this.world(this.screen(event, true)));
     if (item?.value.type === "text") this.callbacks.text?.([item.value.x, item.value.y], item);
   }
