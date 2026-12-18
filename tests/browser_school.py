@@ -4,7 +4,7 @@ import tempfile
 import time
 from base64 import b64encode
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 
@@ -913,7 +913,7 @@ def main():
         expect(anonymous.get_by_role("heading", name="Самообразование")).to_be_hidden()
 
         for denied_page in (student, guest, anonymous):
-            for secret_url in ("/api/teacher/self-study", file_download_href):
+            for secret_url in ("/api/teacher/self-study", "/api/teacher/schedule", file_download_href):
                 status_code = denied_page.evaluate(
                     "async (path) => (await fetch(path, { cache: 'no-store' })).status", secret_url,
                 )
@@ -921,10 +921,11 @@ def main():
         anonymous_context.close()
 
         run_desktop_homework_files_e2e(browser, url, "Newpass8", errors)
+        run_schedule_and_progress_e2e(browser, url, errors)
 
         assert not errors, errors
         assert not live_http, live_http
-        print("Chrome passed: roster, enrollment, password reset, account switching, portal, homework, phone verification, self-study and guest compatibility")
+        print("Chrome passed: roster, enrollment, password reset, account switching, portal, homework, phone verification, self-study, schedule, topic progress and guest compatibility")
         browser.close()
 
 
@@ -1316,6 +1317,154 @@ def run_homework_form_regressions(teacher, url, lesson_id):
         else:
             os.environ["DESK_HOMEWORK_MAX_DOCUMENTS"] = previous_limit
     teacher.locator("#homework-dialog").get_by_role("button", name="Закрыть", exact=True).click()
+
+
+def run_schedule_and_progress_e2e(browser, url, errors):
+    teacher_ctx = browser.new_context(viewport={"width": 1280, "height": 850})
+    teacher = teacher_ctx.new_page()
+    teacher.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        teacher.goto(url + "/teacher")
+        teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
+        teacher.get_by_role("button", name="Войти").click()
+        expect(teacher.get_by_role("heading", name="Сегодня")).to_be_visible()
+
+        # Add a second student with no study plan yet, and set Anna's plan to 1 done + 1 current.
+        teacher.get_by_role("link", name="Ученики").click()
+        teacher.get_by_role("button", name="Добавить ученика").click()
+        teacher.get_by_label("Имя ученика").fill("Виктор")
+        teacher.get_by_label("Логин", exact=True).fill("viktor")
+        teacher.get_by_role("button", name="Добавить", exact=True).click()
+        expect(teacher.locator("#roster-list")).to_contain_text("Виктор")
+
+        anna_roster = teacher.locator("#roster-list article").filter(has_text="Анна")
+        viktor_roster = teacher.locator("#roster-list article").filter(has_text="Виктор")
+        anna_roster.get_by_role("button", name="Карточка", exact=True).click()
+        teacher.locator('[data-profile-tab="plan"]').click()
+        teacher.get_by_role("button", name="Добавить тему").click()
+        teacher.locator("#topic-title").fill("Дроби")
+        teacher.locator("#topic-status").select_option("done")
+        teacher.locator("#topic-save").click()
+        expect(teacher.locator("#topic-dialog")).to_be_hidden()
+        teacher.locator("#profile-details-close").click()
+
+        # Verify topic progress on «Ученики» cards (active plan + empty plan).
+        expect(anna_roster).to_contain_text("Пройдено 1 из 2")
+        expect(anna_roster).to_contain_text("Текущая тема: Уравнения")
+        expect(anna_roster.locator("progress.student-progress-meter")).to_have_attribute("value", "1")
+        expect(anna_roster.locator("progress.student-progress-meter")).to_have_attribute("max", "2")
+        expect(viktor_roster).to_contain_text("План обучения пока не задан")
+        for width, height in ((1280, 850), (768, 1024), (390, 820)):
+            teacher.set_viewport_size({"width": width, "height": height})
+            assert teacher.evaluate("document.documentElement.scrollWidth <= innerWidth"), ("roster", width, height)
+        teacher.set_viewport_size({"width": 1280, "height": 850})
+
+        # Navigate to «Сегодня» and verify student progress overview + empty schedule state.
+        teacher.get_by_role("link", name="Сегодня").click()
+        expect(teacher.get_by_role("heading", name="Расписание занятий")).to_be_visible()
+        expect(teacher.locator("#teacher-schedule")).to_contain_text("Занятий в расписании пока нет.")
+        anna_today = teacher.locator("#teacher-progress article").filter(has_text="Анна")
+        viktor_today = teacher.locator("#teacher-progress article").filter(has_text="Виктор")
+        expect(anna_today).to_contain_text("Пройдено 1 из 2")
+        expect(anna_today).to_contain_text("Текущая тема: Уравнения")
+        expect(anna_today.locator("progress.student-progress-meter")).to_have_attribute("value", "1")
+        expect(viktor_today).to_contain_text("План обучения пока не задан")
+
+        # Create a dated schedule entry for Anna on her assigned board.
+        teacher.locator("#schedule-new").click()
+        expect(teacher.locator("#schedule-dialog")).to_be_visible()
+        teacher.locator("#schedule-student").select_option(label="Анна (anna)")
+        expect(teacher.locator("#schedule-board")).to_contain_text("Прошлый урок")
+        teacher.locator("#schedule-board").select_option(label="Прошлый урок")
+        tomorrow_msk = (datetime.now(timezone.utc) + timedelta(hours=27)).strftime("%Y-%m-%dT15:30:17")
+        teacher.locator("#schedule-starts-at").fill(tomorrow_msk)
+        teacher.locator("#schedule-duration").fill("60")
+        teacher.locator("#schedule-topic").fill("Интегралы")
+        teacher.locator("#schedule-note").fill("Подготовить тест")
+        teacher.locator("#schedule-form button[type='submit']").click()
+        expect(teacher.locator("#schedule-dialog")).to_be_hidden()
+
+        anna_slot = teacher.locator("#teacher-schedule article").filter(has_text="Анна")
+        expect(anna_slot).to_contain_text("Интегралы")
+        expect(anna_slot).to_contain_text("60 мин")
+        expect(anna_slot).to_contain_text("Доска: Прошлый урок")
+        expect(anna_slot).to_contain_text("Подготовить тест")
+        expect(anna_slot.get_by_role("button", name="Начать урок")).to_be_visible()
+
+        # Create a weekly recurring entry for Viktor (who has no board yet).
+        teacher.locator("#schedule-new").click()
+        teacher.locator("#schedule-student").select_option(label="Виктор (viktor)")
+        teacher.locator("#schedule-kind").select_option("weekly")
+        teacher.locator("#schedule-weekday").select_option("5")
+        teacher.locator("#schedule-time").fill("17:30")
+        teacher.locator("#schedule-duration").fill("45")
+        teacher.locator("#schedule-topic").fill("Векторы")
+        teacher.locator("#schedule-form button[type='submit']").click()
+        expect(teacher.locator("#schedule-dialog")).to_be_hidden()
+
+        viktor_slot = teacher.locator("#teacher-schedule article").filter(has_text="Виктор")
+        expect(viktor_slot).to_contain_text("Векторы")
+        expect(viktor_slot).to_contain_text("Еженедельно")
+        expect(viktor_slot).to_contain_text("45 мин")
+
+        # Edit Anna's schedule entry and verify persistence across reload.
+        anna_slot.get_by_role("button", name="Изменить").click()
+        expect(teacher.locator("#schedule-dialog")).to_be_visible()
+        expect(teacher.locator("#schedule-starts-at")).to_have_value(tomorrow_msk)
+        teacher.locator("#schedule-duration").fill("92")
+        teacher.locator("#schedule-topic").fill("Определённые интегралы")
+        teacher.locator("#schedule-form button[type='submit']").click()
+        expect(teacher.locator("#schedule-dialog")).to_be_hidden()
+        teacher.reload()
+        anna_slot = teacher.locator("#teacher-schedule article").filter(has_text="Анна")
+        expect(anna_slot).to_contain_text("Определённые интегралы")
+        expect(anna_slot).to_contain_text("92 мин")
+        expect(anna_slot).to_contain_text("Доска: Прошлый урок")
+        expect(anna_slot.locator("time")).to_have_attribute("datetime", tomorrow_msk[:10] + "T12:30:17.000Z")
+
+        # Responsive layout checks on «Сегодня» across desktop, iPad, and mobile.
+        for width, height in ((1280, 850), (768, 1024), (390, 820)):
+            teacher.set_viewport_size({"width": width, "height": height})
+            assert teacher.evaluate("document.documentElement.scrollWidth <= innerWidth"), ("today", width, height)
+        teacher.set_viewport_size({"width": 1280, "height": 850})
+
+        # Quick-enter lesson from scheduled entry -> /board/{id}?lesson=1; repeat reopens same lesson.
+        anna_slot.get_by_role("button", name="Начать урок").click()
+        teacher.wait_for_url(lambda current: "/board/" in current and "lesson=1" in current)
+        expect(teacher.locator("#status")).to_have_text("Сохранено")
+        expect(teacher.locator("#board-title")).to_have_text("Определённые интегралы")
+        launched_url = teacher.url
+
+        teacher.goto(url + "/teacher")
+        anna_slot = teacher.locator("#teacher-schedule article").filter(has_text="Анна")
+        expect(anna_slot.get_by_role("button", name="Открыть урок")).to_be_visible()
+        anna_slot.get_by_role("button", name="Открыть урок").click()
+        teacher.wait_for_url(launched_url)
+        expect(teacher.locator("#status")).to_have_text("Сохранено")
+
+        # Quick-enter weekly lesson for Viktor (auto-creates and assigns a board + lesson).
+        teacher.goto(url + "/teacher")
+        viktor_slot = teacher.locator("#teacher-schedule article").filter(has_text="Виктор")
+        viktor_slot.get_by_role("button", name="Начать урок").click()
+        teacher.wait_for_url(lambda current: "/board/" in current and "lesson=1" in current)
+        expect(teacher.locator("#status")).to_have_text("Сохранено")
+        expect(teacher.locator("#board-title")).to_have_text("Векторы")
+
+        # Delete Anna's schedule entry (dismiss first, then accept) and verify lesson board still exists.
+        teacher.goto(url + "/teacher")
+        anna_slot = teacher.locator("#teacher-schedule article").filter(has_text="Анна")
+        teacher.once("dialog", lambda dialog: dialog.dismiss())
+        anna_slot.get_by_role("button", name="Удалить").click()
+        expect(anna_slot).to_be_visible()
+        teacher.once("dialog", lambda dialog: dialog.accept())
+        anna_slot.get_by_role("button", name="Удалить").click()
+        expect(teacher.locator("#teacher-schedule article").filter(has_text="Определённые интегралы")).to_have_count(0)
+
+        teacher.goto(launched_url)
+        expect(teacher.locator("#status")).to_have_text("Сохранено")
+        expect(teacher.locator("#board-title")).to_have_text("Определённые интегралы")
+    finally:
+        teacher_ctx.close()
 
 
 if __name__ == "__main__":

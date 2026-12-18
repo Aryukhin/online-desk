@@ -26,6 +26,55 @@ const feedback = (id, text) => {
 };
 const message = (error) => error.status ? error.message : "Нет связи с сервером.";
 const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
+const MOSCOW_OFFSET_SEC = 3 * 3600;
+const moscowDateTimeFormat = new Intl.DateTimeFormat("ru", {
+  timeZone: "UTC", year: "numeric", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+});
+const weekdayShort = ["", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+
+function moscowDayKey(seconds) {
+  return new Date((seconds + MOSCOW_OFFSET_SEC) * 1000).toISOString().slice(0, 10);
+}
+
+function moscowLocalInput(seconds) {
+  return new Date((seconds + MOSCOW_OFFSET_SEC) * 1000).toISOString().slice(0, 19);
+}
+
+function parseMoscowInput(value) {
+  if (!value) return NaN;
+  const ms = Date.parse(value + "+03:00");
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : NaN;
+}
+
+function formatScheduleTime(entry) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const key = moscowDayKey(entry.occurs_at);
+  const hhmm = moscowLocalInput(entry.occurs_at).slice(11, 16);
+  if (key === moscowDayKey(nowSec)) return "Сегодня, " + hhmm + " МСК";
+  if (key === moscowDayKey(nowSec + 86400)) return "Завтра, " + hhmm + " МСК";
+  return moscowDateTimeFormat.format((entry.occurs_at + MOSCOW_OFFSET_SEC) * 1000) + " МСК";
+}
+
+function renderProgressBlock(progress) {
+  if (!progress || !progress.total) {
+    const empty = node("div", null, "student-progress student-progress-empty");
+    empty.append(node("small", "План обучения пока не задан", "student-progress-count"));
+    return empty;
+  }
+  const wrap = node("div", null, "student-progress" + (!progress.current_title ? " student-progress-done" : ""));
+  const head = node("div", null, "student-progress-head");
+  const countText = `Пройдено ${progress.done} из ${progress.total}`;
+  head.append(
+    node("span", countText, "student-progress-count"),
+    node("span", progress.current_title ? "Текущая тема: " + progress.current_title : "Все темы пройдены", "student-progress-current"),
+  );
+  const meter = node("progress", null, "plan-meter student-progress-meter");
+  meter.max = progress.total;
+  meter.value = progress.done;
+  meter.setAttribute("aria-label", countText);
+  wrap.append(head, meter);
+  return wrap;
+}
 
 function node(tag, text, className) {
   const item = document.createElement(tag);
@@ -185,6 +234,8 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
   let homework;
   let profile;
   let lessons;
+  let scheduleEditing = null;
+  let scheduleBoardRequest = 0;
   let selectedChannel = "off";
   const passwordMinLength = el("student-new-password").minLength;
 
@@ -369,6 +420,170 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
     }
   }
 
+  function scheduleRow(entry) {
+    const item = node("article", null, "school-entry schedule-entry");
+    const content = node("div");
+    const head = node("div", null, "schedule-head");
+    const when = node("time", formatScheduleTime(entry), "schedule-time");
+    when.dateTime = new Date(entry.occurs_at * 1000).toISOString();
+    head.append(node("strong", entry.student_name), when);
+    if (entry.weekday != null) {
+      head.append(node("span", "Еженедельно · " + weekdayShort[entry.weekday], "schedule-badge"));
+    }
+    head.append(node("small", entry.duration_minutes + " мин", "schedule-duration"));
+    content.append(head);
+    if (entry.topic) content.append(node("p", entry.topic, "schedule-topic"));
+    if (entry.board_title) content.append(node("small", "Доска: " + entry.board_title, "schedule-board"));
+    if (entry.note) content.append(node("small", entry.note, "schedule-note"));
+    const controls = node("div", null, "school-task-actions");
+    const startBtn = button(entry.lesson ? "Открыть урок" : "Начать урок", () => startScheduledLesson(entry, startBtn));
+    startBtn.classList.add("primary");
+    const editBtn = button("Изменить", () => void openScheduleDialog(entry));
+    const removeBtn = button("Удалить", () => void deleteScheduledLesson(entry, removeBtn));
+    controls.append(startBtn, editBtn, removeBtn);
+    item.append(content, controls);
+    return item;
+  }
+
+  async function startScheduledLesson(entry, control) {
+    feedback("schedule-error", "");
+    control.disabled = true;
+    try {
+      const { id } = await api("/api/teacher/schedule/" + entry.id + "/start", { occurs_at: entry.occurs_at });
+      location.assign("/board/" + id + "?lesson=1");
+    } catch (error) {
+      feedback("schedule-error", message(error));
+      control.disabled = false;
+    }
+  }
+
+  async function deleteScheduledLesson(entry, control) {
+    if (!window.confirm("Удалить занятие из расписания? Созданные уроки сохранятся.")) return;
+    feedback("schedule-error", "");
+    control.disabled = true;
+    try {
+      await api("/api/teacher/schedule/" + entry.id + "/delete", {});
+      await teacherPortal("today");
+    } catch (error) {
+      feedback("schedule-error", message(error));
+      control.disabled = false;
+    }
+  }
+
+  function syncScheduleKind() {
+    const weekly = el("schedule-kind").value === "weekly";
+    show("schedule-dated-fields", !weekly);
+    show("schedule-weekly-fields", weekly);
+    el("schedule-starts-at").required = !weekly;
+    el("schedule-weekday").required = weekly;
+    el("schedule-time").required = weekly;
+  }
+
+  async function loadScheduleBoards(studentId, entry = null) {
+    const select = el("schedule-board");
+    const token = ++scheduleBoardRequest;
+    const selectedBoard = entry?.board || "";
+    select.replaceChildren(new Option("Автоматически (последняя или новая доска)", ""));
+    if (selectedBoard) {
+      select.append(new Option(entry.board_title || "Ранее выбранная доска недоступна", selectedBoard));
+      select.value = selectedBoard;
+    }
+    select.disabled = Boolean(studentId);
+    if (!studentId) return;
+    try {
+      const { boards } = await api("/api/students/" + studentId + "/homework-boards");
+      if (token !== scheduleBoardRequest || !el("schedule-dialog").open) return;
+      for (const board of boards) {
+        if (board.id === selectedBoard) continue;
+        select.append(new Option(board.title, board.id));
+      }
+    } catch (error) {
+      if (token === scheduleBoardRequest && el("schedule-dialog").open) feedback("schedule-form-error", message(error));
+    } finally {
+      if (token === scheduleBoardRequest) select.disabled = false;
+    }
+  }
+
+  async function openScheduleDialog(entry = null) {
+    const token = ++scheduleBoardRequest;
+    scheduleEditing = entry;
+    el("schedule-dialog-title").textContent = entry ? "Изменить занятие" : "Новое занятие в расписании";
+    feedback("schedule-form-error", "");
+    feedback("schedule-error", "");
+    const studentSelect = el("schedule-student");
+    studentSelect.replaceChildren(new Option("Выберите ученика", ""));
+    el("schedule-board").replaceChildren(new Option("Автоматически (последняя или новая доска)", ""));
+    const nowSec = Math.floor(Date.now() / 1000);
+    const defaultStart = Math.ceil((nowSec + 1800) / 3600) * 3600;
+    const isWeekly = Boolean(entry && entry.starts_at == null);
+    el("schedule-kind").value = isWeekly ? "weekly" : "dated";
+    el("schedule-starts-at").value = entry?.starts_at != null ? moscowLocalInput(entry.starts_at) : moscowLocalInput(defaultStart);
+    const moscowNow = new Date((nowSec + MOSCOW_OFFSET_SEC) * 1000);
+    const todayIso = moscowNow.getUTCDay() || 7;
+    el("schedule-weekday").value = String(entry?.weekday || todayIso);
+    el("schedule-time").value = entry?.time || "16:00";
+    el("schedule-duration").value = String(entry?.duration_minutes || 60);
+    el("schedule-topic").value = entry?.topic || "";
+    el("schedule-note").value = entry?.note || "";
+    syncScheduleKind();
+    el("schedule-dialog").showModal();
+    try {
+      const { students } = await api("/api/students");
+      if (!el("schedule-dialog").open || token !== scheduleBoardRequest) return;
+      for (const student of students) {
+        studentSelect.append(new Option(student.name + " (" + student.username + ")", student.id));
+      }
+      if (!students.length) {
+        feedback("schedule-form-error", "Добавьте ученика во вкладке «Ученики».");
+        return;
+      }
+      if (entry && students.some(student => student.id === entry.student)) {
+        studentSelect.value = entry.student;
+      } else if (!entry && students.length === 1) {
+        studentSelect.value = students[0].id;
+      }
+      if (studentSelect.value) {
+        await loadScheduleBoards(studentSelect.value, entry);
+      }
+    } catch (error) {
+      if (token === scheduleBoardRequest && el("schedule-dialog").open) feedback("schedule-form-error", message(error));
+    }
+  }
+
+  el("schedule-new").onclick = () => void openScheduleDialog(null);
+  el("schedule-kind").onchange = syncScheduleKind;
+  el("schedule-student").onchange = () => void loadScheduleBoards(el("schedule-student").value);
+
+  submit("schedule-form", "schedule-form-error", async () => {
+    const student = el("schedule-student").value;
+    if (!student) {
+      throw Object.assign(new Error("Выберите действующего ученика."), { status: 400 });
+    }
+    const weekly = el("schedule-kind").value === "weekly";
+    const duration = Number(el("schedule-duration").value);
+    const payload = {
+      student,
+      board: el("schedule-board").value || null,
+      duration_minutes: Number.isInteger(duration) ? duration : 0,
+      topic: el("schedule-topic").value.trim(),
+      note: el("schedule-note").value.trim(),
+    };
+    if (weekly) {
+      payload.weekday = Number(el("schedule-weekday").value);
+      payload.time = el("schedule-time").value;
+    } else {
+      const startsAt = parseMoscowInput(el("schedule-starts-at").value);
+      if (!Number.isFinite(startsAt)) {
+        throw Object.assign(new Error("Укажите корректную дату и время занятия."), { status: 400 });
+      }
+      payload.starts_at = startsAt;
+    }
+    const url = scheduleEditing ? "/api/teacher/schedule/" + scheduleEditing.id : "/api/teacher/schedule";
+    await api(url, payload);
+    el("schedule-dialog").close();
+    await teacherPortal("today");
+  });
+
   async function teacherPortal(section, { rethrow = false } = {}) {
     try {
       if (section === "self-study") {
@@ -384,6 +599,30 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
         showCourse(data, api);
       } else if (section === "today") {
         recentPanel("teacher-recent", data.recent, true);
+        feedback("schedule-error", "");
+        rows("teacher-schedule", (data.schedule || []).map(scheduleRow), "Занятий в расписании пока нет.");
+        rows("teacher-progress", (data.students || []).map(student => {
+          const record = node("article", null, "school-entry progress-entry");
+          const content = node("div");
+          content.append(node("strong", student.name));
+          if (student.subject) content.append(node("small", student.subject));
+          content.append(renderProgressBlock(student.progress));
+          const controls = node("div", null, "school-task-actions");
+          controls.append(button("Карточка", () =>
+            openProfile(student.id, error => feedback("teacher-error", error), () => teacherPortal("today"), student)));
+          record.append(content, controls);
+          return record;
+        }), "Учеников пока нет.");
+        const current = Number(filters.get("page")) || 1;
+        const nav = [];
+        for (const [page, label, visible] of [[current - 1, "Назад", current > 1], [current + 1, "Дальше", Boolean(data.students_more)]]) {
+          if (!visible) continue;
+          const query = new URLSearchParams(filters);
+          query.set("section", "today");
+          query.set("page", page);
+          nav.push(cabinetLink(label, "/teacher?" + query));
+        }
+        el("teacher-progress-pages").replaceChildren(...nav);
         rows("teacher-upcoming", upcomingRows(data, true, teacherFiles), "Нет актуальных заданий.");
         rows("teacher-resets", data.resets.map(student => {
           const record = node("article", null, "school-entry");
@@ -585,16 +824,19 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       show("roster-empty", !students.length);
       feedback("roster-error", "");
       el("roster-list").replaceChildren(...students.map((student) => {
-        const record = node("article", null, "school-entry");
+        const record = node("article", null, "school-entry roster-entry");
         const content = node("div");
         content.append(node("strong", student.name), node("small", student.username +
           (student.active ? " · Аккаунт активен" : " · Ожидает регистрации")));
-        const invitation = invitationButton(student, "roster-error");
-        record.append(content, button("Карточка", () =>
-          openProfile(student.id, (error) => feedback("roster-error", error), roster, student)), invitation);
         if (student.subject) content.append(node("small", student.subject));
-        if (student.recent_board) record.append(cabinetLink("Начать занятие", "/board/" + student.recent_board, "cabinet-link"));
-        else record.append(button("Начать занятие", () => createBoard(student)));
+        content.append(renderProgressBlock(student.progress));
+        const actions = node("div", null, "school-task-actions");
+        const invitation = invitationButton(student, "roster-error");
+        actions.append(button("Карточка", () =>
+          openProfile(student.id, (error) => feedback("roster-error", error), roster, student)), invitation);
+        if (student.recent_board) actions.append(cabinetLink("Начать занятие", "/board/" + student.recent_board, "cabinet-link"));
+        else actions.append(button("Начать занятие", () => createBoard(student)));
+        record.append(content, actions);
         if (student.password_reset) record.append(resetControls(student));
         return record;
       }));
@@ -1392,7 +1634,11 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       const { items, more, plan } = await cabinet(true, tab, { person: selected.id });
       if (!pressed()) return;
       if (tab === "plan") {
-        renderPlan(panel, plan, data => api("/api/students/" + selected.id + "/plan", data));
+        renderPlan(panel, plan, async data => {
+          const saved = await api("/api/students/" + selected.id + "/plan", data);
+          if (profile === selected) profile.planDirty = true;
+          return saved;
+        });
         return;
       }
       panel.replaceChildren(...items.map(item => tab === "homework" ? homeworkRow(item, { link: true, teacher: true, files: task => openFiles(task, false, options => profileTab(tab, options)) }) : lessonRow(item, true)));
@@ -1451,6 +1697,13 @@ export function setupSchool({ api, getClientId, entrance, teacherSession, create
       report(message(error));
     }
   }
+
+  el("profile-dialog").addEventListener("close", () => {
+    if (profile?.planDirty) {
+      profile.planDirty = false;
+      Promise.resolve(profile.saved?.()).catch(() => {});
+    }
+  });
 
   submit("profile-form", "profile-error", async () => {
     const fields = ["name", "subject", "level", "goals", "notes"];

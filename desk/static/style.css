@@ -673,3 +673,36 @@ button.plan-topic:hover:not(:disabled) { background: none; }
   #self-study-topic-dialog { padding: 16px; }
   #self-study-topic-dialog .topic-options { grid-template-columns: 1fr; }
 }
+
+/* Teacher schedule and student topic progress */
+.cabinet-schedule-panel, .cabinet-progress-panel { margin-bottom: 18px; }
+.school-list { grid-template-columns: minmax(0, 1fr); }
+.school-entry { min-width: 0; }
+.school-entry > .school-task-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 0 1 auto; max-width: 100%; }
+.school-task-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.schedule-entry > div:first-child, .progress-entry > div:first-child, .roster-entry > div:first-child { flex: 1 1 220px; min-width: 0; }
+.schedule-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
+.schedule-head strong { overflow-wrap: anywhere; }
+.schedule-head time.schedule-time { font-weight: 600; color: var(--blue); font-variant-numeric: tabular-nums; display: inline; }
+.schedule-badge {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  background: var(--tint); color: #1b43b2; font-size: .78rem; font-weight: 600;
+}
+.schedule-head small.schedule-duration { display: inline; color: var(--muted); font-size: .84rem; }
+.schedule-topic { margin-top: 4px; font-weight: 500; }
+.schedule-board { margin-top: 2px; }
+.schedule-note { margin-top: 2px; font-style: italic; }
+.student-progress { display: grid; gap: 6px; margin-top: 6px; min-width: 0; }
+.student-progress-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.student-progress-count { font-size: .86rem; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.student-progress-current { font-size: .86rem; color: var(--muted); overflow-wrap: anywhere; }
+.student-progress-done .student-progress-current { color: #0f6b5b; font-weight: 600; }
+.student-progress-meter { height: 6px; border-radius: 999px; overflow: hidden; }
+.student-progress-empty .student-progress-count { font-weight: 400; color: var(--muted); }
+#schedule-dialog { width: min(calc(100% - 24px), 520px); }
+.schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.schedule-grid label { display: grid; gap: 6px; min-width: 0; }
+@media (max-width: 540px) {
+  #schedule-dialog { padding: 16px; }
+  .schedule-grid { grid-template-columns: 1fr; }
+}

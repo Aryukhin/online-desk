@@ -3,9 +3,9 @@ import secrets
 import threading
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime
 
-from .cabinet import cabinet_data
+from .cabinet import MOSCOW_TZ, cabinet_data, schedule_occurrences
 from .homework_files import HomeworkFiles, homework_status
 from .plan import save_plan
 from .protocol import TOKEN, ApiError, is_uuid, require, text_field
@@ -17,6 +17,9 @@ STUDENT_COOKIE = "desk_student"
 USERNAME = re.compile(r"[a-z0-9][a-z0-9._-]{2,39}")
 PHONE = re.compile(r"\+[1-9][0-9]{7,14}")
 CODE = re.compile(r"[0-9]{6}")
+SCHEDULE_TIME = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+MIN_SCHEDULE_TIMESTAMP = 946684800
+MAX_SCHEDULE_TIMESTAMP = 253402289999  # 9999-12-31 23:59:59 Moscow time
 ENROLLMENT_AGE = 3 * 86400
 CODE_AGE = 10 * 60
 
@@ -360,6 +363,24 @@ class School:
             (root,),
         ).fetchone()
 
+    @staticmethod
+    def create_lesson(db, root, invite, title, day):
+        require(text_field(title, 100), "Укажите тему занятия.")
+        require(isinstance(day, str) and len(day) == 10, "Укажите дату занятия.")
+        try:
+            require(date.fromisoformat(day).isoformat() == day, "Укажите дату занятия.")
+        except ValueError:
+            raise ApiError(400, "Укажите дату занятия.") from None
+        if not db.execute("SELECT 1 FROM lessons WHERE id=?", (root,)).fetchone():
+            db.execute("INSERT INTO lessons VALUES (?,?,?,0)", (root, root, day))
+        lesson = str(uuid.uuid4())
+        now = int(time.time() * 1000)
+        db.execute("INSERT INTO boards VALUES (?,?,?,?)", (lesson, title.strip(), secrets.token_urlsafe(32), now))
+        latest = db.execute("SELECT MAX(created) FROM lessons WHERE board=?", (root,)).fetchone()[0]
+        db.execute("INSERT INTO lessons VALUES (?,?,?,?)", (lesson, root, day, max(now, latest + 1)))
+        db.execute("UPDATE boards SET updated=? WHERE id=?", (now, root))
+        return lesson
+
     def lessons(self, db, board, method, data):
         root = board["root"]
         if method == "GET":
@@ -377,22 +398,174 @@ class School:
             ).fetchall()
             return self.app.json({"root": root, "lessons": [dict(row) for row in rows] or
                                   [{"id": root, "title": board["title"], "day": None}]})
-        title, day = data.get("title"), data.get("day")
-        require(text_field(title, 100), "Укажите тему занятия.")
-        require(isinstance(day, str) and len(day) == 10, "Укажите дату занятия.")
-        try:
-            require(date.fromisoformat(day).isoformat() == day, "Укажите дату занятия.")
-        except ValueError:
-            raise ApiError(400, "Укажите дату занятия.") from None
-        if not db.execute("SELECT 1 FROM lessons WHERE id=?", (root,)).fetchone():
-            db.execute("INSERT INTO lessons VALUES (?,?,?,0)", (root, root, day))
-        lesson = str(uuid.uuid4())
-        now = int(time.time() * 1000)
-        db.execute("INSERT INTO boards VALUES (?,?,?,?)", (lesson, title.strip(), secrets.token_urlsafe(32), now))
-        latest = db.execute("SELECT MAX(created) FROM lessons WHERE board=?", (root,)).fetchone()[0]
-        db.execute("INSERT INTO lessons VALUES (?,?,?,?)", (lesson, root, day, max(now, latest + 1)))
-        db.execute("UPDATE boards SET updated=? WHERE id=?", (now, root))
+        lesson = self.create_lesson(db, root, board["invite"], data.get("title"), data.get("day"))
         return self.app.json({"id": lesson}, 201)
+
+    def schedule_route(self, request, method, path):
+        if path == "/api/teacher/schedule" and method in ("GET", "POST"):
+            if method == "GET":
+                with self.store.connect() as db:
+                    db.execute("BEGIN")
+                    self.app.teacher(db, request)
+                    return self.app.json({"entries": schedule_occurrences(db, include_past_dated=True)})
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.app.teacher(db, request)
+                return self.app.json(self.save_schedule(db, None, self.app.body(request)), 201)
+        match = re.fullmatch(r"/api/teacher/schedule/([^/]+)(?:/(delete|start))?", path)
+        if match and is_uuid(match[1]) and method == "POST":
+            entry_id, action = match.groups()
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.app.teacher(db, request)
+                data = self.app.body(request)
+                if action == "delete":
+                    return self.app.json(self.delete_schedule(db, entry_id))
+                if action == "start":
+                    payload, created = self.start_schedule(db, entry_id, data)
+                    return self.app.json(payload, 201 if created else 200)
+                return self.app.json(self.save_schedule(db, entry_id, data))
+        with self.store.connect() as db:
+            self.app.teacher(db, request)
+        raise ApiError(404, "Страница не найдена.")
+
+    @staticmethod
+    def save_schedule(db, entry_id, data):
+        existing = None
+        if entry_id is not None:
+            existing = db.execute("SELECT id,student,board FROM schedule_entries WHERE id=?", (entry_id,)).fetchone()
+            if existing is None:
+                raise ApiError(404, "Занятие в расписании не найдено.")
+        student = data.get("student")
+        require(
+            is_uuid(student) and db.execute("SELECT 1 FROM students WHERE id=? AND archived=0", (student,)).fetchone(),
+            "Выберите действующего ученика.",
+        )
+        board = data.get("board")
+        if board is not None:
+            require(
+                is_uuid(board) and db.execute(
+                    """SELECT 1 FROM boards b JOIN board_students a ON a.board=b.id
+                       WHERE b.id=? AND a.student=?
+                         AND NOT EXISTS (SELECT 1 FROM lessons l WHERE l.id=b.id AND l.board!=b.id)""",
+                    (board, student),
+                ).fetchone(),
+                "Выберите доску, назначенную этому ученику.",
+            )
+        starts_at = data.get("starts_at")
+        weekday = data.get("weekday")
+        time_hm = data.get("time")
+        if starts_at is not None:
+            require(weekday is None and time_hm is None, "Укажите дату и время или день недели и время.")
+            require(
+                type(starts_at) is int and MIN_SCHEDULE_TIMESTAMP <= starts_at <= MAX_SCHEDULE_TIMESTAMP,
+                "Укажите корректную дату и время занятия.",
+            )
+        else:
+            require(type(weekday) is int and 1 <= weekday <= 7, "Укажите день недели от 1 до 7.")
+            require(isinstance(time_hm, str) and SCHEDULE_TIME.fullmatch(time_hm) is not None,
+                    "Укажите время в формате ЧЧ:ММ.")
+        duration = data.get("duration_minutes")
+        require(type(duration) is int and 5 <= duration <= 480, "Укажите длительность занятия от 5 до 480 минут.")
+        topic = data.get("topic", "")
+        note = data.get("note", "")
+        require(text_field(topic, 100, allow_empty=True), "Тема занятия может содержать до 100 символов.")
+        require(text_field(note, 2000, allow_empty=True), "Заметка может содержать до 2000 символов.")
+        topic, note = topic.strip(), note.strip()
+        now = int(time.time())
+        if entry_id is None:
+            entry_id = str(uuid.uuid4())
+            db.execute(
+                """INSERT INTO schedule_entries
+                   (id,student,board,starts_at,weekday,time_hm,duration_minutes,topic,note,created,updated)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (entry_id, student, board, starts_at, weekday, time_hm, duration, topic, note, now, now),
+            )
+        else:
+            db.execute(
+                """UPDATE schedule_entries
+                   SET student=?,board=?,starts_at=?,weekday=?,time_hm=?,duration_minutes=?,topic=?,note=?,updated=?
+                   WHERE id=?""",
+                (student, board, starts_at, weekday, time_hm, duration, topic, note, now, entry_id),
+            )
+            if existing["student"] != student or existing["board"] != board:
+                db.execute("DELETE FROM schedule_lessons WHERE entry=?", (entry_id,))
+        return schedule_occurrences(db, now=now, conditions=[("id=?", entry_id)], include_past_dated=True)[0]
+
+    @staticmethod
+    def delete_schedule(db, entry_id):
+        result = db.execute("DELETE FROM schedule_entries WHERE id=?", (entry_id,))
+        if result.rowcount == 0:
+            raise ApiError(404, "Занятие в расписании не найдено.")
+        return {}
+
+    def start_schedule(self, db, entry_id, data):
+        entry = db.execute(
+            """SELECT e.*,s.name AS student_name,s.archived AS student_archived
+               FROM schedule_entries e JOIN students s ON s.id=e.student WHERE e.id=?""",
+            (entry_id,),
+        ).fetchone()
+        if entry is None:
+            raise ApiError(404, "Занятие в расписании не найдено.")
+        if entry["student_archived"]:
+            raise ApiError(409, "Аккаунт ученика удалён. Выберите действующего ученика.")
+        occurs_at = data.get("occurs_at")
+        require(
+            type(occurs_at) is int and MIN_SCHEDULE_TIMESTAMP <= occurs_at <= MAX_SCHEDULE_TIMESTAMP,
+            "Укажите дату и время занятия из расписания.",
+        )
+        occ_dt = datetime.fromtimestamp(occurs_at, MOSCOW_TZ)
+        if entry["starts_at"] is not None:
+            require(occurs_at == entry["starts_at"], "Указанное время не совпадает с расписанием.")
+        else:
+            require(
+                occ_dt.isoweekday() == entry["weekday"]
+                and occ_dt.strftime("%H:%M") == entry["time_hm"]
+                and occ_dt.second == 0,
+                "Указанное время не совпадает с расписанием.",
+            )
+        existing = db.execute(
+            """SELECT sl.lesson,l.board AS root
+               FROM schedule_lessons sl JOIN lessons l ON l.id=sl.lesson
+               WHERE sl.entry=? AND sl.occurs_at=?""",
+            (entry_id, occurs_at),
+        ).fetchone()
+        if existing is not None:
+            if not db.execute("SELECT 1 FROM board_students WHERE board=? AND student=?",
+                              (existing["root"], entry["student"])).fetchone():
+                raise ApiError(409, "Доска больше не назначена этому ученику. Выберите другую доску в расписании.")
+            return {"id": existing["lesson"]}, False
+        if entry["board"] is not None:
+            root = db.execute(
+                """SELECT b.id,b.title,b.invite FROM boards b JOIN board_students a ON a.board=b.id
+                   WHERE b.id=? AND a.student=?
+                     AND NOT EXISTS (SELECT 1 FROM lessons l WHERE l.id=b.id AND l.board!=b.id)""",
+                (entry["board"], entry["student"]),
+            ).fetchone()
+            if root is None:
+                raise ApiError(409, "Доска больше не назначена этому ученику. Выберите другую доску в расписании.")
+        else:
+            root = db.execute(
+                """SELECT b.id,b.title,b.invite FROM boards b JOIN board_students a ON a.board=b.id
+                   WHERE a.student=?
+                     AND NOT EXISTS (SELECT 1 FROM lessons l WHERE l.id=b.id AND l.board!=b.id)
+                   ORDER BY b.updated DESC,b.id LIMIT 1""",
+                (entry["student"],),
+            ).fetchone()
+            if root is None:
+                root_id = str(uuid.uuid4())
+                invite = secrets.token_urlsafe(32)
+                now_ms = int(time.time() * 1000)
+                board_title = entry["student_name"].strip()[:100] or "Доска"
+                db.execute("INSERT INTO boards VALUES (?,?,?,?)", (root_id, board_title, invite, now_ms))
+                db.execute("INSERT INTO board_students VALUES (?,?)", (root_id, entry["student"]))
+                root = {"id": root_id, "title": board_title, "invite": invite}
+        day = occ_dt.strftime("%Y-%m-%d")
+        title = entry["topic"].strip() or f"Урок {occ_dt.strftime('%d.%m.%Y')}"
+        lesson_id = self.create_lesson(db, root["id"], root["invite"], title, day)
+        db.execute("INSERT INTO schedule_lessons (entry,occurs_at,lesson) VALUES (?,?,?)",
+                   (entry_id, occurs_at, lesson_id))
+        return {"id": lesson_id}, True
 
     def assignment(self, db, board, assigned, method, data):
         if method == "GET":

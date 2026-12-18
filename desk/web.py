@@ -255,6 +255,8 @@ class App:
                 raise ApiError(403, "Запрос с другого сайта отклонён.")
         if path == "/api/teacher/self-study" or path.startswith("/api/teacher/self-study/"):
             return self.self_study.route(request, method, path)
+        if path == "/api/teacher/schedule" or path.startswith("/api/teacher/schedule/"):
+            return self.school.schedule_route(request, method, path)
         if path == "/api/teacher/course" and method == "POST":
             with self.store.connect() as db:
                 self.teacher(db, request)

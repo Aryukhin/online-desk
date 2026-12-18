@@ -30,6 +30,22 @@
         <a class="cabinet-link" href="/students">Выбрать ученика</a>
       </header>
       <div id="teacher-recent" class="cabinet-feature"></div>
+      <section class="school-panel cabinet-schedule-panel" aria-labelledby="teacher-schedule-title">
+        <header class="cabinet-section-heading">
+          <h2 id="teacher-schedule-title">Расписание занятий</h2>
+          <button id="schedule-new" class="primary small" type="button">Добавить занятие</button>
+        </header>
+        <p id="schedule-error" class="error" role="alert" hidden></p>
+        <div id="teacher-schedule" class="school-list"></div>
+      </section>
+      <section class="school-panel cabinet-progress-panel" aria-labelledby="teacher-progress-title">
+        <header class="cabinet-section-heading">
+          <h2 id="teacher-progress-title">Прогресс учеников по плану</h2>
+          <a href="/students">Весь список</a>
+        </header>
+        <div id="teacher-progress" class="school-list"></div>
+        <div id="teacher-progress-pages" class="cabinet-pages"></div>
+      </section>
       <div class="cabinet-columns">
         <section class="school-panel">
           <header class="cabinet-section-heading"><h2>Ближайшее ДЗ</h2><a href="/teacher?section=homework">Все задания</a></header>
@@ -768,6 +784,51 @@
       <p class="error" id="lessons-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" data-close="lessons-dialog">Закрыть</button></div>
     </div>
+  </dialog>
+  <dialog id="schedule-dialog" aria-labelledby="schedule-dialog-title">
+    <form id="schedule-form" class="school-form">
+      <h2 id="schedule-dialog-title">Новое занятие в расписании</h2>
+      <label for="schedule-student">Ученик</label>
+      <select id="schedule-student" required></select>
+      <label for="schedule-board">Доска (необязательно)</label>
+      <select id="schedule-board"></select>
+      <label for="schedule-kind">Повторение</label>
+      <select id="schedule-kind">
+        <option value="dated">Разовое (дата и время)</option>
+        <option value="weekly">Еженедельно</option>
+      </select>
+      <div id="schedule-dated-fields" class="school-form">
+        <label for="schedule-starts-at">Дата и время (МСК)</label>
+        <input id="schedule-starts-at" type="datetime-local" step="1" required>
+      </div>
+      <div id="schedule-weekly-fields" class="schedule-grid" hidden>
+        <label for="schedule-weekday">День недели
+          <select id="schedule-weekday">
+            <option value="1">Понедельник</option>
+            <option value="2">Вторник</option>
+            <option value="3">Среда</option>
+            <option value="4">Четверг</option>
+            <option value="5">Пятница</option>
+            <option value="6">Суббота</option>
+            <option value="7">Воскресенье</option>
+          </select>
+        </label>
+        <label for="schedule-time">Время (МСК)
+          <input id="schedule-time" type="time">
+        </label>
+      </div>
+      <label for="schedule-duration">Длительность (минут)</label>
+      <input id="schedule-duration" type="number" min="5" max="480" value="60" required>
+      <label for="schedule-topic">Тема занятия</label>
+      <input id="schedule-topic" maxlength="100" placeholder="Например, Квадратные уравнения">
+      <label for="schedule-note">Личная заметка (видна только преподавателю)</label>
+      <textarea id="schedule-note" rows="3" maxlength="2000" placeholder="Что повторить, материалы к уроку"></textarea>
+      <p id="schedule-form-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" data-close="schedule-dialog">Отмена</button>
+        <button type="submit" class="primary">Сохранить</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="self-study-track-dialog" aria-labelledby="self-study-track-heading">
     <form id="self-study-track-form" class="school-form">
