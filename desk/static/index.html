@@ -314,6 +314,7 @@
             <button type="button" data-tool="hand" aria-pressed="false" title="Перемещение (H или пробел)"><span aria-hidden="true">✥</span>Рука</button>
             <button type="button" data-tool="laser" aria-pressed="false" title="Указка (L)"><span aria-hidden="true">◉</span>Указка</button>
             <button type="button" id="add-image" title="Вставить картинку или Ctrl+V"><span aria-hidden="true">🖼</span>Фото</button>
+            <button type="button" id="import-pdf" class="pdf-import-action" title="Импортировать страницы PDF на доску"><span aria-hidden="true">📄</span>Импорт PDF</button>
           </div>
           <div class="shape-row" role="group" aria-label="Фигуры (Shift — ровные углы)">
             <button type="button" data-tool="line" aria-pressed="false" title="Прямая линия (Shift — ровные углы)" aria-label="Линия">╱</button>
@@ -422,13 +423,52 @@
   <dialog id="export-dialog" aria-labelledby="export-title">
     <div class="invite-panel">
       <h2 id="export-title">Экспорт доски</h2>
-      <p>Сохраните текущий конспект урока картинкой PNG или распечатайте в PDF.</p>
+      <p>Сохраните конспект картинкой PNG, распечатайте или скачайте многостраничный PDF.</p>
+      <fieldset class="export-scope">
+        <legend>Область экспорта</legend>
+        <label class="export-option">
+          <input type="radio" name="export-scope" id="export-scope-all" value="all" checked>
+          <span>Вся доска</span>
+        </label>
+        <label class="export-option" id="export-scope-selection-label">
+          <input type="radio" name="export-scope" id="export-scope-selection" value="selection" disabled>
+          <span>Выделенная область</span>
+        </label>
+      </fieldset>
+      <p id="export-status" role="status" hidden></p>
+      <p id="export-error" class="error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="export-close" type="button">Закрыть</button>
         <button id="export-pdf" type="button">Печать / PDF</button>
+        <button id="export-notes-pdf" type="button">Многостраничный конспект</button>
         <button id="export-png" class="primary" type="button">Скачать PNG</button>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="pdf-import-dialog" aria-labelledby="pdf-import-title">
+    <form id="pdf-import-form" novalidate>
+      <h2 id="pdf-import-title">Импорт PDF на доску</h2>
+      <p>Выберите PDF-файл и укажите страницы. Страницы добавятся на доску как изображения.</p>
+      <label for="pdf-import-file">PDF-файл</label>
+      <input id="pdf-import-file" type="file" accept=".pdf,application/pdf">
+      <p id="pdf-import-meta" role="status" hidden></p>
+      <div id="pdf-import-options" class="pdf-import-options" hidden>
+        <label for="pdf-import-pages">Страницы (например, 1, 3-5; до 20 страниц)</label>
+        <input id="pdf-import-pages" type="text" autocomplete="off" spellcheck="false" placeholder="1, 3-5">
+        <div id="pdf-import-picker" class="pdf-page-picker" role="group" aria-label="Выбор страниц" hidden></div>
+        <label class="pdf-import-check">
+          <input id="pdf-import-pin" type="checkbox">
+          <span>Закрепить страницы на фоне</span>
+        </label>
+      </div>
+      <p id="pdf-import-status" role="status" hidden></p>
+      <p id="pdf-import-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="pdf-import-cancel" type="button">Отмена</button>
+        <button id="pdf-import-submit" class="primary" type="submit" disabled>Импортировать</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="confirm-delete" aria-labelledby="delete-title">

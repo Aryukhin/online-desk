@@ -743,6 +743,7 @@ class App:
             "/canvas.js": ("canvas.js", "text/javascript"),
             "/storage.js": ("storage.js", "text/javascript"),
             "/homework-files.js": ("homework-files.js", "text/javascript"),
+            "/pdf-notes.js": ("pdf-notes.js", "text/javascript"),
             "/pdf-preview.js": ("pdf-preview.js", "text/javascript"),
             "/learning.js": ("learning.js", "text/javascript"),
             "/plan.js": ("plan.js", "text/javascript"),

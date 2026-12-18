@@ -1,14 +1,17 @@
 import asyncio
+import io
 import json
 import os
 import re
 import tempfile
 import threading
-from base64 import b64decode
+import uuid
+from base64 import b64decode, b64encode
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlparse
 
+from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
 from desk.asgi import Disconnected, LiveBoard
@@ -240,6 +243,333 @@ def check_offline_undo_redo_follow_up(browser, url):
     assert {item["id"]: item["value"] for item in state(teacher, redo_board)["objects"]} == expected_batch
     pixel(teacher, (410, 320), "#c53947")
     pixel(teacher, (410, 380), "#c53947")
+
+    assert not errors, errors
+    teacher_context.close()
+    guest_context.close()
+
+
+def check_pdf_import_and_exports(browser, url):
+    def hex_to_rgb(hex_color):
+        return tuple(int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+
+    def rgb_close(a, b, tol=28):
+        return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+    def count_color_pixels(img, hex_color, tol=24):
+        target = hex_to_rgb(hex_color)
+        rgb = img.convert("RGB")
+        # Stride by 2 for fast deterministic scanning across large PNGs.
+        w, h = rgb.size
+        pix = rgb.load()
+        hits = 0
+        for y in range(0, h, 2):
+            for x in range(0, w, 2):
+                r, g, b = pix[x, y]
+                if abs(r - target[0]) <= tol and abs(g - target[1]) <= tol and abs(b - target[2]) <= tol:
+                    hits += 1
+        return hits
+
+    teacher_context = browser.new_context(viewport={"width": 1200, "height": 780}, accept_downloads=True)
+    guest_context = browser.new_context(viewport={"width": 1100, "height": 760})
+    teacher = teacher_context.new_page()
+    guest = guest_context.new_page()
+    errors = []
+    teacher.on("pageerror", lambda error: errors.append(str(error)))
+    guest.on("pageerror", lambda error: errors.append(str(error)))
+
+    def open_board(title):
+        teacher.goto(url + "/teacher?section=boards")
+        teacher.get_by_role("button", name="Новая доска").click()
+        teacher.get_by_label("Название", exact=True).fill(title)
+        teacher.get_by_role("button", name="Сохранить", exact=True).click()
+        saved(teacher)
+        board = urlparse(teacher.url).path.split("/")[-1]
+        invite = state(teacher, board)["invite"]
+        guest.goto(url + "/join/" + board + "#" + invite)
+        saved(guest)
+        return board
+
+    teacher.goto(url + "/teacher")
+    teacher.get_by_label("Пароль преподавателя").fill(PASSWORD)
+    teacher.get_by_role("button", name="Войти").click()
+    teacher.get_by_role("link", name="Мои доски").click()
+    expect(teacher.get_by_role("button", name="Новая доска")).to_be_visible(timeout=7000)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        # Build a temporary 5-page PDF with visually distinct A4-ratio pages.
+        page_colors = ["#e03030", "#20a040", "#2860e0", "#e68a1e", "#8a38c8"]
+        pdf_pages = [Image.new("RGB", (420, 594), hex_to_rgb(c)) for c in page_colors]
+        pdf_path = tmp / "sample-5-pages.pdf"
+        pdf_pages[0].save(pdf_path, "PDF", save_all=True, append_images=pdf_pages[1:])
+
+        # 1. PDF import: validation, cancel, 1,3-5 range with pinning, sync, reload, undo/redo.
+        import_board = open_board("Импорт PDF")
+        teacher.get_by_role("button", name="Импорт PDF", exact=True).click()
+        expect(teacher.locator("#pdf-import-dialog")).to_be_visible()
+        teacher.locator("#pdf-import-file").set_input_files(str(pdf_path))
+        expect(teacher.locator("#pdf-import-meta")).to_contain_text("страниц: 5", timeout=10000)
+
+        # Invalid range leaves board unchanged.
+        teacher.locator("#pdf-import-pages").fill("1-9")
+        teacher.locator("#pdf-import-submit").click()
+        expect(teacher.locator("#pdf-import-error")).to_be_visible()
+        expect(teacher.locator("#pdf-import-dialog")).to_be_visible()
+        assert state(teacher, import_board)["objects"] == []
+
+        # Cancellation leaves board unchanged.
+        teacher.locator("#pdf-import-cancel").click()
+        expect(teacher.locator("#pdf-import-dialog")).to_be_hidden()
+        assert state(teacher, import_board)["objects"] == []
+
+        # Import pages 1,3-5 pinned onto the board.
+        teacher.get_by_role("button", name="Импорт PDF", exact=True).click()
+        teacher.locator("#pdf-import-file").set_input_files(str(pdf_path))
+        expect(teacher.locator("#pdf-import-meta")).to_contain_text("страниц: 5", timeout=10000)
+        teacher.locator("#pdf-import-pages").fill("1,3-5")
+        teacher.locator("#pdf-import-pin").check()
+        teacher.locator("#pdf-import-submit").click()
+        expect(teacher.locator("#pdf-import-dialog")).to_be_hidden(timeout=15000)
+        saved(teacher)
+
+        verify(guest, import_board, lambda data: len(data["objects"]) == 4)
+        teacher_objs = state(teacher, import_board)["objects"]
+        guest_objs = state(guest, import_board)["objects"]
+        assert [o["id"] for o in teacher_objs] == [o["id"] for o in guest_objs]
+        assert len({o["value"]["asset"] for o in teacher_objs}) == 4
+
+        expected_colors = [page_colors[0], page_colors[2], page_colors[3], page_colors[4]]
+        for idx, obj in enumerate(teacher_objs):
+            val = obj["value"]
+            assert val["type"] == "image" and val.get("pinned") is True, val
+            assert abs(val["w"] / val["h"] - 420 / 594) < 0.03, val
+            if idx > 0:
+                prev = teacher_objs[idx - 1]["value"]
+                assert val["y"] >= prev["y"] + prev["h"] + 20, (prev, val)
+            asset_b64 = teacher.evaluate(
+                """async ([board, asset]) => {
+                    const res = await fetch(`/api/boards/${board}/assets/${asset}`, {
+                        headers: {"X-Desk-Client": sessionStorage.getItem("desk-client")},
+                    });
+                    if (!res.ok) throw new Error("asset " + res.status);
+                    const buf = new Uint8Array(await res.arrayBuffer());
+                    let bin = "";
+                    for (const b of buf) bin += String.fromCharCode(b);
+                    return btoa(bin);
+                }""",
+                [import_board, val["asset"]],
+            )
+            img = Image.open(io.BytesIO(b64decode(asset_b64))).convert("RGB")
+            center = img.getpixel((img.width // 2, img.height // 2))
+            assert rgb_close(center, hex_to_rgb(expected_colors[idx])), (idx, center, expected_colors[idx])
+
+        # Reload both clients and verify imported pages survive and render.
+        teacher.reload()
+        guest.reload()
+        saved(teacher)
+        saved(guest)
+        reloaded = state(teacher, import_board)["objects"]
+        assert [o["id"] for o in reloaded] == [o["id"] for o in teacher_objs]
+        assert [o["value"]["asset"] for o in reloaded] == [o["value"]["asset"] for o in teacher_objs]
+        assert all(o["value"].get("pinned") is True for o in reloaded)
+        first = reloaded[0]["value"]
+        pixel(teacher, (first["x"] + first["w"] / 2, first["y"] + first["h"] / 2), expected_colors[0])
+
+        # Single undo removes all 4 imported pages; redo restores all 4.
+        teacher.get_by_role("button", name="Отмена", exact=True).click()
+        saved(teacher)
+        verify(guest, import_board, lambda data: data["objects"] == [])
+        teacher.get_by_role("button", name="Повтор", exact=True).click()
+        saved(teacher)
+        verify(guest, import_board, lambda data: len(data["objects"]) == 4)
+
+        # 2. Selected-area export (PNG & intercepted print), empty disabled, stale rejection.
+        export_board = open_board("Экспорт области")
+        teacher.locator("#export-btn").click()
+        expect(teacher.locator("#export-scope-all")).to_be_checked()
+        expect(teacher.locator("#export-scope-selection")).to_be_disabled()
+        teacher.locator("#export-close").click()
+
+        teacher.get_by_role("button", name="Перо", exact=True).click()
+        teacher.get_by_label("Толщина пера").select_option("14")
+        teacher.get_by_role("button", name="Красный", exact=True).click()
+        draw(teacher, (320, 220), (460, 220))
+        saved(teacher)
+        teacher.get_by_role("button", name="Синий", exact=True).click()
+        draw(teacher, (680, 440), (820, 440))
+        saved(teacher)
+        verify(guest, export_board, lambda data: len(data["objects"]) == 2)
+
+        # Select ONLY the red stroke.
+        teacher.get_by_role("button", name="Выбор", exact=True).click()
+        teacher.mouse.click(*canvas_point(teacher, 390, 220))
+        expect(teacher.locator("#erase")).to_be_enabled()
+
+        teacher.locator("#export-btn").click()
+        expect(teacher.locator("#export-scope-selection")).to_be_enabled()
+        teacher.locator("#export-scope-selection").check()
+        with teacher.expect_download() as sel_dl:
+            teacher.locator("#export-png").click()
+        sel_png_path = tmp / "selected.png"
+        sel_dl.value.save_as(sel_png_path)
+        sel_img = Image.open(sel_png_path).convert("RGB")
+        assert count_color_pixels(sel_img, "#c53947") > 40, "selected PNG missing red stroke"
+        assert count_color_pixels(sel_img, "#275fe5") == 0, "selected PNG leaked blue stroke or handles"
+
+        # Intercept window.print and compare printed sheet pixels with selected PNG.
+        teacher.evaluate("""() => {
+            window.__printCount = 0;
+            window.__printDataUrl = null;
+            window.print = () => {
+                window.__printCount += 1;
+                const img = document.getElementById("print-sheet");
+                const c = document.createElement("canvas");
+                c.width = img.naturalWidth;
+                c.height = img.naturalHeight;
+                c.getContext("2d").drawImage(img, 0, 0);
+                window.__printDataUrl = c.toDataURL("image/png");
+            };
+        }""")
+        teacher.locator("#export-btn").click()
+        teacher.locator("#export-scope-selection").check()
+        teacher.locator("#export-pdf").click()
+        teacher.wait_for_function("() => window.__printCount === 1", timeout=7000)
+        print_data_url = teacher.evaluate("() => window.__printDataUrl")
+        print_img = Image.open(io.BytesIO(b64decode(print_data_url.split(",", 1)[1]))).convert("RGB")
+        assert print_img.size == sel_img.size, (print_img.size, sel_img.size)
+        assert print_img.tobytes() == sel_img.tobytes(), "selected print pixels differ from PNG"
+
+        # Full-board export still includes both strokes and is larger than selected area.
+        teacher.locator("#export-btn").click()
+        expect(teacher.locator("#export-scope-all")).to_be_checked()
+        with teacher.expect_download() as full_dl:
+            teacher.locator("#export-png").click()
+        full_png_path = tmp / "full.png"
+        full_dl.value.save_as(full_png_path)
+        full_img = Image.open(full_png_path).convert("RGB")
+        assert count_color_pixels(full_img, "#c53947") > 40
+        assert count_color_pixels(full_img, "#275fe5") > 40
+        assert full_img.width > sel_img.width and full_img.height > sel_img.height
+
+        # Stale selection: guest deletes the selected red stroke while dialog is open on selection scope.
+        red_obj = next(o for o in state(teacher, export_board)["objects"] if o["value"]["color"] == "#c53947")
+        teacher.locator("#export-btn").click()
+        teacher.locator("#export-scope-selection").check()
+        guest.evaluate(
+            """async ([board, objId, rev, opId]) => {
+                const res = await fetch(`/api/boards/${board}/operation`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-Desk-Client": sessionStorage.getItem("desk-client"),
+                        "Authorization": "Bearer " + location.hash.slice(1),
+                    },
+                    body: JSON.stringify({ id: opId, kind: "delete", object: objId, expected: rev }),
+                });
+                if (!res.ok) throw new Error("delete " + res.status);
+            }""",
+            [export_board, red_obj["id"], red_obj["revision"], str(uuid.uuid4())],
+        )
+        verify(teacher, export_board, lambda data: len(data["objects"]) == 1)
+        teacher.locator("#export-png").click()
+        expect(teacher.locator("#export-error")).to_be_visible()
+        expect(teacher.locator("#export-dialog")).to_be_visible()
+        teacher.locator("#export-close").click()
+
+        # 3. Multi-page A4 notes PDF export spanning 2x2 pages in reading order.
+        notes_board = open_board("Конспект урока")
+        notes_strokes = [
+            ("#c53947", [[100, 100], [420, 100]]),     # Page 1: top-left (red)
+            ("#14795c", [[1300, 100], [1620, 100]]),   # Page 2: top-right (green)
+            ("#d97706", [[100, 1900], [420, 1900]]),   # Page 3: bottom-left (orange)
+            ("#275fe5", [[1300, 1900], [1620, 1900]]), # Page 4: bottom-right (blue)
+        ]
+        teacher.evaluate(
+            """async ([board, opId, ops]) => {
+                const res = await fetch(`/api/boards/${board}/operation`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-Desk-Client": sessionStorage.getItem("desk-client"),
+                    },
+                    body: JSON.stringify({ id: opId, kind: "batch", ops }),
+                });
+                if (!res.ok) throw new Error("batch " + res.status);
+            }""",
+            [
+                notes_board,
+                str(uuid.uuid4()),
+                [
+                    {
+                        "kind": "put",
+                        "object": str(uuid.uuid4()),
+                        "expected": None,
+                        "value": {"type": "stroke", "points": pts, "color": color, "width": 24},
+                    }
+                    for color, pts in notes_strokes
+                ],
+            ],
+        )
+        verify(teacher, notes_board, lambda data: len(data["objects"]) == 4)
+        teacher.evaluate("() => { window.__printCount = 0; window.print = () => { window.__printCount += 1; }; }")
+
+        teacher.locator("#export-btn").click()
+        with teacher.expect_download() as notes_dl:
+            teacher.locator("#export-notes-pdf").click()
+        expect(teacher.locator("#export-dialog")).to_be_hidden(timeout=10000)
+        assert teacher.evaluate("() => window.__printCount") == 0
+        assert notes_dl.value.suggested_filename.endswith(".pdf")
+        notes_pdf_path = tmp / "notes.pdf"
+        notes_dl.value.save_as(notes_pdf_path)
+        pdf_bytes = notes_pdf_path.read_bytes()
+        assert pdf_bytes.startswith(b"%PDF-1.4")
+
+        # Reopen downloaded multi-page PDF with vendored PDF.js and verify A4 dimensions & page content order.
+        inspected = teacher.evaluate(
+            """async (pdfB64) => {
+                const { loadPdfJs, openPdfDocument, renderPdfPage } = await import("/pdf-preview.js");
+                const bin = atob(pdfB64);
+                const data = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+                const pdfjs = await loadPdfJs();
+                const task = openPdfDocument(pdfjs, { data });
+                const pdf = await task.promise;
+                const pages = [];
+                const canvas = document.createElement("canvas");
+                try {
+                    for (let n = 1; n <= pdf.numPages; n++) {
+                        const page = await pdf.getPage(n);
+                        const base = page.getViewport({ scale: 1 });
+                        await renderPdfPage(pdfjs, page, canvas, { maxSide: 900, scale: 1 });
+                        pages.push({
+                            width: base.width,
+                            height: base.height,
+                            png: canvas.toDataURL("image/png"),
+                        });
+                    }
+                } finally {
+                    canvas.width = canvas.height = 0;
+                    await task.destroy();
+                }
+                return { numPages: pdf.numPages, pages };
+            }""",
+            b64encode(pdf_bytes).decode(),
+        )
+        assert inspected["numPages"] == 4, inspected["numPages"]
+        for page_info in inspected["pages"]:
+            assert abs(page_info["width"] - 595.28) < 1.0, page_info
+            assert abs(page_info["height"] - 841.89) < 1.0, page_info
+        rendered_pages = [
+            Image.open(io.BytesIO(b64decode(p["png"].split(",", 1)[1]))).convert("RGB")
+            for p in inspected["pages"]
+        ]
+        assert count_color_pixels(rendered_pages[0], "#c53947") > 20
+        assert count_color_pixels(rendered_pages[0], "#275fe5") == 0
+        assert count_color_pixels(rendered_pages[1], "#14795c") > 20
+        assert count_color_pixels(rendered_pages[2], "#d97706") > 20
+        assert count_color_pixels(rendered_pages[3], "#275fe5") > 20
+        assert count_color_pixels(rendered_pages[3], "#c53947") == 0
 
     assert not errors, errors
     teacher_context.close()
@@ -1639,7 +1969,8 @@ def main():
         check_stylus_sync_resilience(browser, url)
         check_ws_delta_reconnect(browser, url)
         check_image_pinning(browser, url)
-        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, stylus sync resilience, delta WS reconnect, image pinning, link rotation")
+        check_pdf_import_and_exports(browser, url)
+        print("Chrome passed: live stroke, persistence, independent undo/zoom, move/delete, mouse/touch gestures, pen events, offline reload, reconnection, offline undo/redo edits, stylus sync resilience, delta WS reconnect, image pinning, pdf import & exports, link rotation")
         browser.close()
 
 

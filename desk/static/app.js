@@ -1,4 +1,6 @@
 import { BoardCanvas, uid } from "./canvas.js";
+import { exportNotesPdf } from "./pdf-notes.js";
+import { loadPdfJs, openPdfDocument, renderPdfPage } from "./pdf-preview.js";
 import { setupSchool } from "./school.js";
 import { clearSelfStudy } from "./self-study.js";
 import { BoardSocket } from "./socket.js";
@@ -12,6 +14,8 @@ const feedback = (target, text) => {
   show(target, Boolean(text));
 };
 const MAX_BATCH_OBJECTS = 1000;
+const MAX_PDF_IMPORT_PAGES = 20;
+const MAX_PDF_PAGE_BYTES = 890_000;
 const BOARD_CLIPBOARD_TYPE = "application/x-online-desk-selection";
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const GRIDS = [
@@ -302,6 +306,109 @@ async function compressImage(file) {
   }
 }
 
+function parsePdfPageRange(text, totalPages, maxPages = MAX_PDF_IMPORT_PAGES) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return { error: "Укажите номера страниц, например: 1, 3-5." };
+  const pages = new Set();
+  for (const raw of trimmed.split(",")) {
+    const token = raw.trim();
+    if (!token) return { error: "Некорректный диапазон страниц. Используйте формат вроде 1, 3-5." };
+    let match = /^(\d+)$/.exec(token);
+    if (match) {
+      const n = Number(match[1]);
+      if (n < 1 || n > totalPages) return { error: `Страница ${n} вне диапазона 1–${totalPages}.` };
+      pages.add(n);
+      if (pages.size > maxPages) return { error: `За один раз можно импортировать не более ${maxPages} страниц.` };
+      continue;
+    }
+    match = /^(\d+)\s*-\s*(\d+)$/.exec(token);
+    if (!match) return { error: "Некорректный диапазон страниц. Используйте формат вроде 1, 3-5." };
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    if (start < 1 || end > totalPages || start > end) {
+      return { error: `Диапазон ${start}-${end} вне допустимых границ 1–${totalPages}.` };
+    }
+    for (let n = start; n <= end; n++) {
+      pages.add(n);
+      if (pages.size > maxPages) return { error: `За один раз можно импортировать не более ${maxPages} страниц.` };
+    }
+  }
+  return { pages: [...pages].sort((a, b) => a - b) };
+}
+
+function formatPdfPageRange(pages) {
+  if (!pages.length) return "";
+  const sorted = [...new Set(pages)].sort((a, b) => a - b);
+  const ranges = [];
+  let start = sorted[0];
+  let end = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === end + 1) {
+      end = sorted[i];
+    } else {
+      ranges.push(start === end ? String(start) : `${start}-${end}`);
+      start = end = sorted[i];
+    }
+  }
+  ranges.push(start === end ? String(start) : `${start}-${end}`);
+  return ranges.join(", ");
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("Не удалось прочитать изображение."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function compressCanvasImage(sourceCanvas, maxBytes = MAX_PDF_PAGE_BYTES) {
+  const encode = async (canvas, quality) => {
+    let blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", quality));
+    if (!blob || blob.type !== "image/webp") {
+      blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+    }
+    return blob;
+  };
+  let work = sourceCanvas;
+  let owned = false;
+  let scale = 1;
+  let quality = 0.86;
+  try {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (scale < 1) {
+        const next = document.createElement("canvas");
+        next.width = Math.max(1, Math.round(sourceCanvas.width * scale));
+        next.height = Math.max(1, Math.round(sourceCanvas.height * scale));
+        const ctx = next.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, next.width, next.height);
+        ctx.drawImage(sourceCanvas, 0, 0, next.width, next.height);
+        if (owned) work.width = work.height = 0;
+        work = next;
+        owned = true;
+      }
+      const blob = await encode(work, quality);
+      if (blob && blob.size > 0 && blob.size <= maxBytes) {
+        const src = await blobToDataUrl(blob);
+        if (src.length <= 1_200_000) {
+          return { src, w: sourceCanvas.width, h: sourceCanvas.height };
+        }
+      }
+      if (attempt < 2) {
+        quality = Math.max(0.54, quality - 0.14);
+      } else {
+        scale *= 0.78;
+        quality = Math.max(0.5, quality - 0.06);
+      }
+    }
+    throw new Error("Страница PDF превышает допустимый размер.");
+  } finally {
+    if (owned) work.width = work.height = 0;
+  }
+}
+
 class Workspace {
   constructor(id, mode, token) {
     Object.assign(this, {
@@ -436,9 +543,10 @@ class Workspace {
       await storage.saveAsset(this.cacheKey + ":" + data.asset, blob).catch(() => {});
       return { ...item, value: { ...value, asset: data.asset } };
     };
-    return operation.kind === "batch"
-      ? { ...operation, ops: await Promise.all(operation.ops.map(upload)) }
-      : upload(operation);
+    if (operation.kind !== "batch") return upload(operation);
+    const ops = [];
+    for (const item of operation.ops) ops.push(await upload(item));
+    return { ...operation, ops };
   }
 
   async receiveState(state, current) {
@@ -574,7 +682,8 @@ class Workspace {
         show("login-switch");
       }
     }
-    for (const id of ["editor", "invite", "export-dialog", "notes-dialog", "assignment-dialog", "homework-photo-dialog", "homework-pdf-dialog", "homework-files-dialog", "homework-dialog", "profile-dialog", "lessons-dialog"]) {
+    this.resetPdfImport?.();
+    for (const id of ["editor", "invite", "export-dialog", "pdf-import-dialog", "notes-dialog", "assignment-dialog", "homework-photo-dialog", "homework-pdf-dialog", "homework-files-dialog", "homework-dialog", "profile-dialog", "lessons-dialog"]) {
       if (el(id).open) el(id).close();
     }
     return true;
@@ -700,6 +809,7 @@ class Workspace {
         pinButton.setAttribute("aria-pressed", String(pinned));
         pinButton.querySelector(".pin-label").textContent = pinned ? "Открепить" : "Закрепить";
         pinButton.title = pinned ? "Открепить изображение, чтобы перемещать или удалять" : "Закрепить изображение на фоне";
+        this.updateExportScope?.(false);
       },
       zoomed: (scale) => { el("zoom-reset").textContent = Math.round(scale * 100) + "%"; },
       cameraMoved: () => this.scheduleCameraSave(),
@@ -1290,8 +1400,14 @@ class Workspace {
     stage.addEventListener("dragover", (event) => { event.preventDefault(); });
     stage.addEventListener("drop", (event) => {
       event.preventDefault();
-      const file = [...(event.dataTransfer?.files || [])].find((f) => f.type.startsWith("image/"));
-      if (file) void this.insertImageFile(file);
+      const files = [...(event.dataTransfer?.files || [])];
+      const image = files.find((f) => f.type.startsWith("image/"));
+      if (image) {
+        void this.insertImageFile(image);
+        return;
+      }
+      const pdf = files.find((f) => f.type === "application/pdf" || f.name?.toLowerCase().endsWith(".pdf"));
+      if (pdf) this.openPdfImport?.(pdf);
     });
 
     // Follow-me button (teacher)
@@ -1305,32 +1421,8 @@ class Workspace {
       }
     };
 
-    // Export dialog (PNG / Print-PDF)
-    el("export-btn").onclick = () => el("export-dialog").showModal();
-    el("export-close").onclick = () => el("export-dialog").close();
-    el("export-png").onclick = async () => {
-      const blob = await this.canvas.exportPng();
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = (this.title || "board").replace(/[\\/:*?"<>|]+/g, "_") + ".png";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-      el("export-dialog").close();
-    };
-    el("export-pdf").onclick = async () => {
-      const blob = await this.canvas.exportPng();
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const img = el("print-sheet");
-      img.onload = () => {
-        el("export-dialog").close();
-        window.print();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
-      };
-      img.src = url;
-    };
+    this.wirePdfImport();
+    this.wireExport();
 
     el("zoom-in").onclick = () => this.canvas.zoom(Math.SQRT2);
     el("zoom-out").onclick = () => this.canvas.zoom(1 / Math.SQRT2);
@@ -1398,6 +1490,358 @@ class Workspace {
     window.addEventListener("copy", this.onCopy);
     window.addEventListener("paste", this.onPaste);
     window.addEventListener("beforeunload", this.beforeUnload);
+  }
+
+  wirePdfImport() {
+    const dialog = el("pdf-import-dialog");
+    const fileInput = el("pdf-import-file");
+    const pagesInput = el("pdf-import-pages");
+    const picker = el("pdf-import-picker");
+    const pinInput = el("pdf-import-pin");
+    const submitBtn = el("pdf-import-submit");
+    let pdfjs = null;
+    let activeTask = null;
+    let activePdf = null;
+    let loadController = null;
+    let importController = null;
+    let importing = false;
+
+    const setBusy = (busy) => {
+      importing = busy;
+      fileInput.disabled = busy;
+      pagesInput.disabled = busy;
+      pinInput.disabled = busy;
+      submitBtn.disabled = busy || !activePdf;
+      for (const box of picker.querySelectorAll("input")) box.disabled = busy;
+    };
+
+    const releasePdf = () => {
+      loadController?.abort();
+      importController?.abort();
+      loadController = null;
+      importController = null;
+      const task = activeTask;
+      activeTask = null;
+      activePdf = null;
+      if (task) void task.destroy().catch(() => {});
+    };
+    this.resetPdfImport = releasePdf;
+
+    const syncPickerFromInput = () => {
+      if (!activePdf || picker.hidden) return;
+      const parsed = parsePdfPageRange(pagesInput.value, activePdf.numPages);
+      const selected = new Set(parsed.pages || []);
+      for (const box of picker.querySelectorAll("input")) {
+        box.checked = selected.has(Number(box.value));
+      }
+    };
+
+    const renderPicker = (numPages) => {
+      picker.replaceChildren();
+      if (numPages > 30) {
+        picker.hidden = true;
+        return;
+      }
+      for (let n = 1; n <= numPages; n++) {
+        const label = document.createElement("label");
+        label.className = "pdf-page-chip";
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = String(n);
+        box.onchange = () => {
+          const checked = [...picker.querySelectorAll("input:checked")].map((input) => Number(input.value));
+          if (checked.length > MAX_PDF_IMPORT_PAGES) {
+            box.checked = false;
+            feedback("pdf-import-error", `За один раз можно импортировать не более ${MAX_PDF_IMPORT_PAGES} страниц.`);
+            return;
+          }
+          feedback("pdf-import-error", "");
+          pagesInput.value = formatPdfPageRange(checked);
+        };
+        const span = document.createElement("span");
+        span.textContent = String(n);
+        label.append(box, span);
+        picker.append(label);
+      }
+      picker.hidden = false;
+    };
+
+    const loadSelectedFile = async (file) => {
+      releasePdf();
+      show("pdf-import-options", false);
+      picker.hidden = true;
+      picker.replaceChildren();
+      feedback("pdf-import-meta", "");
+      feedback("pdf-import-error", "");
+      submitBtn.disabled = true;
+      if (!file) {
+        feedback("pdf-import-status", "");
+        return;
+      }
+      const controller = loadController = new AbortController();
+      feedback("pdf-import-status", "Чтение PDF…");
+      try {
+        const data = new Uint8Array(await file.arrayBuffer());
+        if (controller.signal.aborted) return;
+        pdfjs ||= await loadPdfJs();
+        if (controller.signal.aborted) return;
+        const task = activeTask = openPdfDocument(pdfjs, { data });
+        const pdf = await task.promise;
+        if (controller.signal.aborted || !dialog.open) return;
+        activePdf = pdf;
+        feedback("pdf-import-meta", `${file.name} · страниц: ${pdf.numPages}`);
+        pagesInput.value = pdf.numPages === 1 ? "1" : `1-${Math.min(pdf.numPages, MAX_PDF_IMPORT_PAGES)}`;
+        renderPicker(pdf.numPages);
+        syncPickerFromInput();
+        show("pdf-import-options", true);
+        feedback("pdf-import-status", "");
+        submitBtn.disabled = false;
+      } catch {
+        if (controller.signal.aborted) return;
+        releasePdf();
+        feedback("pdf-import-status", "");
+        feedback("pdf-import-error", "Не удалось открыть PDF-файл.");
+      }
+    };
+
+    const openDialog = (file = null) => {
+      if (dialog.open) return;
+      releasePdf();
+      fileInput.value = "";
+      pagesInput.value = "";
+      pinInput.checked = false;
+      show("pdf-import-options", false);
+      picker.hidden = true;
+      picker.replaceChildren();
+      feedback("pdf-import-meta", "");
+      feedback("pdf-import-status", "");
+      feedback("pdf-import-error", "");
+      setBusy(false);
+      dialog.showModal();
+      if (file) void loadSelectedFile(file);
+    };
+    this.openPdfImport = openDialog;
+
+    el("import-pdf").onclick = () => openDialog();
+    const cancelImport = () => {
+      releasePdf();
+      dialog.close();
+    };
+    el("pdf-import-cancel").onclick = cancelImport;
+    dialog.oncancel = (event) => {
+      event.preventDefault();
+      cancelImport();
+    };
+    dialog.addEventListener("close", () => {
+      if (dialog.open) return;
+      releasePdf();
+      fileInput.value = "";
+      feedback("pdf-import-status", "");
+      setBusy(false);
+    });
+    fileInput.onchange = (event) => {
+      const file = event.target.files?.[0] || null;
+      void loadSelectedFile(file);
+    };
+    pagesInput.oninput = () => {
+      feedback("pdf-import-error", "");
+      syncPickerFromInput();
+    };
+    el("pdf-import-form").onsubmit = async (event) => {
+      event.preventDefault();
+      if (importing) return;
+      if (!activePdf) {
+        feedback("pdf-import-error", "Выберите PDF-файл.");
+        return;
+      }
+      const parsed = parsePdfPageRange(pagesInput.value, activePdf.numPages);
+      if (parsed.error) {
+        feedback("pdf-import-error", parsed.error);
+        pagesInput.focus();
+        return;
+      }
+      const controller = importController = new AbortController();
+      const pdf = activePdf;
+      const cancelled = () => controller.signal.aborted || this.stopped || !dialog.open;
+      const offscreen = document.createElement("canvas");
+      const rendered = [];
+      feedback("pdf-import-error", "");
+      setBusy(true);
+      try {
+        for (let index = 0; index < parsed.pages.length; index++) {
+          if (cancelled()) return;
+          const pageNum = parsed.pages[index];
+          feedback("pdf-import-status", `Подготовка страницы ${index + 1} из ${parsed.pages.length}…`);
+          const page = await pdf.getPage(pageNum);
+          if (cancelled()) {
+            page.cleanup();
+            return;
+          }
+          await renderPdfPage(pdfjs, page, offscreen, { maxSide: 2400, signal: controller.signal });
+          if (cancelled()) return;
+          const compressed = await compressCanvasImage(offscreen);
+          if (cancelled()) return;
+          rendered.push(compressed);
+        }
+        const view = this.canvas.getViewBox();
+        const viewW = Math.max(240, view.right - view.left);
+        const viewH = Math.max(180, view.bottom - view.top);
+        const maxW = viewW * 0.65;
+        const maxH = viewH * 0.82;
+        const gap = Math.max(24, Math.round(Math.min(48, viewH * 0.05)));
+        const centerX = (view.left + view.right) / 2;
+        const placed = rendered.map(({ src, w, h }) => {
+          const k = Math.min(1, maxW / w, maxH / h);
+          return { src, fw: Math.max(1, Math.round(w * k)), fh: Math.max(1, Math.round(h * k)) };
+        });
+        let y = Math.round(view.top + Math.max(24, (viewH - placed[0].fh) / 2));
+        const pinned = pinInput.checked;
+        const ops = placed.map(({ src, fw, fh }) => {
+          const x = Math.round(centerX - fw / 2);
+          const value = { type: "image", x, y, w: fw, h: fh, src };
+          if (pinned) value.pinned = true;
+          y += fh + gap;
+          return { kind: "put", object: uid(), expected: null, value };
+        });
+        if (this.record("batch", { ops })) {
+          dialog.close();
+          notice(`Импортировано страниц: ${ops.length}.`);
+        }
+      } catch (error) {
+        if (!cancelled()) {
+          feedback("pdf-import-error", error?.message || "Не удалось импортировать страницы PDF.");
+        }
+      } finally {
+        offscreen.width = offscreen.height = 0;
+        if (importController === controller) {
+          importController = null;
+          feedback("pdf-import-status", "");
+          setBusy(false);
+        }
+      }
+    };
+  }
+
+  wireExport() {
+    const dialog = el("export-dialog");
+    const allRadio = el("export-scope-all");
+    const selRadio = el("export-scope-selection");
+    let exportBusy = false;
+
+    const downloadBlob = (blob, filename) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    };
+
+    const baseName = () => (this.title || "board").replace(/[\\/:*?"<>|]+/g, "_");
+
+    this.updateExportScope = (reset = false) => {
+      const hasSelection = this.canvas.hasSelection();
+      selRadio.disabled = exportBusy || !hasSelection;
+      if (reset) allRadio.checked = true;
+    };
+
+    const setBusy = (busy, message = "") => {
+      exportBusy = busy;
+      for (const id of ["export-png", "export-pdf", "export-notes-pdf", "export-scope-all"]) {
+        el(id).disabled = busy;
+      }
+      selRadio.disabled = busy || !this.canvas.hasSelection();
+      feedback("export-status", message);
+    };
+
+    const resolveScope = () => {
+      const scope = selRadio.checked ? "selection" : "all";
+      if (scope === "selection" && !this.canvas.hasSelection()) {
+        feedback("export-error", "Выделенные объекты больше не доступны на доске.");
+        return null;
+      }
+      feedback("export-error", "");
+      return scope;
+    };
+
+    allRadio.onchange = selRadio.onchange = () => feedback("export-error", "");
+    el("export-btn").onclick = () => {
+      feedback("export-error", "");
+      feedback("export-status", "");
+      this.updateExportScope(true);
+      dialog.showModal();
+    };
+    el("export-close").onclick = () => dialog.close();
+    el("export-png").onclick = async () => {
+      const scope = resolveScope();
+      if (!scope) return;
+      setBusy(true, "Подготовка PNG…");
+      try {
+        const blob = await this.canvas.exportPng({ scope });
+        if (!blob) {
+          feedback("export-error", "Выделенные объекты больше не доступны на доске.");
+          return;
+        }
+        downloadBlob(blob, baseName() + ".png");
+        dialog.close();
+      } catch (error) {
+        feedback("export-error", error?.message || "Не удалось сохранить PNG.");
+      } finally {
+        setBusy(false);
+      }
+    };
+    el("export-pdf").onclick = async () => {
+      const scope = resolveScope();
+      if (!scope) return;
+      setBusy(true, "Подготовка к печати…");
+      try {
+        const blob = await this.canvas.exportPng({ scope });
+        if (!blob) {
+          feedback("export-error", "Выделенные объекты больше не доступны на доске.");
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const img = el("print-sheet");
+        try {
+          await new Promise((resolve, reject) => {
+            img.onload = resolve;
+            img.onerror = () => reject(new Error("Не удалось подготовить страницу для печати."));
+            img.src = url;
+          });
+        } catch (error) {
+          URL.revokeObjectURL(url);
+          throw error;
+        }
+        dialog.close();
+        window.print();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      } catch (error) {
+        feedback("export-error", error?.message || "Не удалось подготовить печать.");
+      } finally {
+        setBusy(false);
+      }
+    };
+    el("export-notes-pdf").onclick = async () => {
+      const scope = resolveScope();
+      if (!scope) return;
+      setBusy(true, "Создание многостраничного PDF…");
+      try {
+        const result = await exportNotesPdf(this.canvas, {
+          scope,
+          onProgress: (page, total) => feedback("export-status", `Подготовка страницы ${page} из ${total}…`),
+        });
+        if (!result?.blob) {
+          feedback("export-error", "Выделенные объекты больше не доступны на доске.");
+          return;
+        }
+        downloadBlob(result.blob, baseName() + ".pdf");
+        dialog.close();
+      } catch (error) {
+        feedback("export-error", error?.message || "Не удалось создать PDF.");
+      } finally {
+        setBusy(false);
+      }
+    };
   }
 
   wireInvite() {

@@ -1455,33 +1455,63 @@ export class BoardCanvas {
     this.drawSoon(scene);
   }
 
-  async exportPng() {
-    const boxes = [...this.objects.values()].map(({ value }) => this.bounds(value));
+  hasSelection() {
+    for (const id of this.selection) {
+      if (this.objects.has(id)) return true;
+    }
+    return false;
+  }
+
+  snapshot(scope = "all") {
+    const items = scope === "selection"
+      ? [...this.objects.values()].filter((item) => this.selection.has(item.id))
+      : [...this.objects.values()];
+    if (scope === "selection" && !items.length) return null;
+    const ordered = [
+      ...items.filter(({ value }) => isPinnedImage(value)),
+      ...items.filter(({ value }) => !isPinnedImage(value)),
+    ];
+    const entries = ordered.map(({ value }) => ({ value, box: this.bounds(value) }));
     const pad = 48;
-    const bounds = boxes.length
-      ? boxes.reduce((r, b) => [Math.min(r[0], b[0]), Math.min(r[1], b[1]), Math.max(r[2], b[2]), Math.max(r[3], b[3])])
+    const bounds = entries.length
+      ? entries.reduce(
+        (r, { box }) => [Math.min(r[0], box[0]), Math.min(r[1], box[1]), Math.max(r[2], box[2]), Math.max(r[3], box[3])],
+        [Infinity, Infinity, -Infinity, -Infinity],
+      )
       : [0, 0, 1200, 800];
-    const w = Math.max(400, bounds[2] - bounds[0] + pad * 2);
-    const h = Math.max(300, bounds[3] - bounds[1] + pad * 2);
-    const scale = Math.min(2, 4096 / Math.max(w, h));
-    const out = document.createElement("canvas");
-    out.width = Math.round(w * scale);
-    out.height = Math.round(h * scale);
+    const minW = scope === "all" ? 400 : 1;
+    const minH = scope === "all" ? 300 : 1;
+    const rawW = bounds[2] - bounds[0] + pad * 2;
+    const rawH = bounds[3] - bounds[1] + pad * 2;
+    const extraX = Math.max(0, (minW - rawW) / 2);
+    const extraY = Math.max(0, (minH - rawH) / 2);
+    const rect = [
+      bounds[0] - pad - extraX,
+      bounds[1] - pad - extraY,
+      bounds[2] + pad + extraX,
+      bounds[3] + pad + extraY,
+    ];
+    return { scope, items: entries, bounds, rect, grid: this.grid };
+  }
+
+  async renderRegion(snapshot, rect, scale, { canvas = null } = {}) {
+    const out = canvas || document.createElement("canvas");
+    out.width = Math.max(1, Math.round((rect[2] - rect[0]) * scale));
+    out.height = Math.max(1, Math.round((rect[3] - rect[1]) * scale));
     const ctx = out.getContext("2d");
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = "#fafbfe";
     ctx.fillRect(0, 0, out.width, out.height);
-    const cam = { x: (pad - bounds[0]) * scale, y: (pad - bounds[1]) * scale, scale };
-    this.drawBackground(ctx, out.width, out.height, cam);
+    const cam = { x: -rect[0] * scale, y: -rect[1] * scale, scale };
+    this.drawBackground(ctx, out.width, out.height, cam, snapshot.grid);
+    ctx.save();
     ctx.translate(cam.x, cam.y);
     ctx.scale(scale, scale);
+    const cull = [rect[0] - 24, rect[1] - 24, rect[2] + 24, rect[3] + 24];
     this.exporting = true;
     try {
-      const items = [...this.objects.values()];
-      const ordered = [
-        ...items.filter(({ value }) => isPinnedImage(value)),
-        ...items.filter(({ value }) => !isPinnedImage(value)),
-      ];
-      for (const { value } of ordered) {
+      for (const { value, box } of snapshot.items) {
+        if (!boxesIntersect(cull, box)) continue;
         const key = value.asset || value.src;
         const temporary = value.type === "image" && !this.imageCache.has(key);
         if (value.type === "image") await this.getImage(value).ready;
@@ -1489,9 +1519,24 @@ export class BoardCanvas {
         if (temporary) this.releaseImage(key);
       }
     } finally {
+      ctx.restore();
       this.exporting = false;
       this.drawSoon();
     }
-    return new Promise((resolve) => out.toBlob(resolve, "image/png"));
+    return out;
+  }
+
+  async exportPng({ scope = "all" } = {}) {
+    const snap = this.snapshot(scope);
+    if (!snap) return null;
+    const w = snap.rect[2] - snap.rect[0];
+    const h = snap.rect[3] - snap.rect[1];
+    const scale = Math.min(2, 4096 / Math.max(w, h));
+    const out = await this.renderRegion(snap, snap.rect, scale);
+    try {
+      return await new Promise((resolve) => out.toBlob(resolve, "image/png"));
+    } finally {
+      out.width = out.height = 0;
+    }
   }
 }
