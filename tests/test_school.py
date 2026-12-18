@@ -221,6 +221,8 @@ class SchoolTests(unittest.TestCase):
         old = self.database.parent / "v6.sqlite3"
         with closing(sqlite3.connect(self.database)) as before, closing(sqlite3.connect(old)) as db:
             before.backup(db)
+            db.execute("DROP TABLE schedule_lessons")
+            db.execute("DROP TABLE schedule_entries")
             db.execute("DROP TABLE self_study_materials")
             db.execute("DROP TABLE self_study_topics")
             db.execute("DROP TABLE self_study_tracks")
@@ -310,6 +312,8 @@ class SchoolTests(unittest.TestCase):
                 "self_study_tracks",
                 "self_study_topics",
                 "self_study_materials",
+                "schedule_entries",
+                "schedule_lessons",
             ):
                 self.assertIn(expected_table, tables)
             self.assertEqual(db.execute("SELECT count(*) FROM password_reset_requests").fetchone()[0], 0)
@@ -1611,6 +1615,8 @@ class SchoolTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as source, closing(sqlite3.connect(legacy_db)) as db:
             source.backup(db)
             db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("DROP TABLE schedule_lessons")
+            db.execute("DROP TABLE schedule_entries")
             db.execute("DROP TABLE homework_files")
             db.execute("DROP TABLE homework_attempts")
             db.execute("""
@@ -2131,6 +2137,298 @@ class SchoolTests(unittest.TestCase):
                          [(task, "", "Только-файл.pdf")])
         meta = self.teacher.call(f"/api/students/homework/{task}/files")
         self.assertEqual([f["id"] for f in meta["files"]], [attachment])
+
+    def test_schema_v12_migration_preserves_existing_data_and_creates_schedule_tables(self):
+        legacy_db = self.database.parent / "v11.sqlite3"
+        topic_id = identity()
+        self.teacher.call(f"/api/students/{self.alice}/plan", {
+            "revision": 0,
+            "topics": [{"id": topic_id, "title": "Дроби", "description": "", "status": "current"}],
+        })
+        task = self.task(int(time.time()) + 3600, "Сохранить при миграции v12")
+        with closing(sqlite3.connect(self.database)) as source, closing(sqlite3.connect(legacy_db)) as db:
+            source.backup(db)
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("DROP TABLE schedule_lessons")
+            db.execute("DROP TABLE schedule_entries")
+            db.execute("PRAGMA user_version=11")
+            db.commit()
+
+        with Store(legacy_db).connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], DATABASE_VERSION)
+            self.assertEqual([tuple(r) for r in db.execute("PRAGMA integrity_check").fetchall()], [("ok",)])
+            self.assertEqual(db.execute("SELECT count(*) FROM schedule_entries").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM schedule_lessons").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT text FROM homework WHERE id=?", (task,)).fetchone()[0],
+                             "Сохранить при миграции v12")
+            self.assertEqual(db.execute("SELECT student FROM board_students WHERE board=?", (self.board,)).fetchone()[0],
+                             self.alice)
+            plan_row = db.execute("SELECT topics FROM study_plans WHERE student=?", (self.alice,)).fetchone()
+            self.assertEqual(json.loads(plan_row["topics"])[0]["title"], "Дроби")
+
+    def test_schedule_crud_validation_and_role_access_control(self):
+        from datetime import datetime, timedelta, timezone
+        msk = timezone(timedelta(hours=3))
+        starts_at = int(datetime(2026, 12, 20, 16, 30, tzinfo=msk).timestamp())
+        bob, bob_client = self.register("bob")
+        bob_board = self.teacher.call("/api/boards", {"title": "Доска Боба"})["id"]
+        self.teacher.call(f"/api/boards/{bob_board}/assignment", {"student": bob})
+        unassigned_board = self.teacher.call("/api/boards", {"title": "Свободная доска"})["id"]
+        child_lesson = self.teacher.call(self.path + "/lessons", {"title": "Урок 1", "day": "2026-12-17"})["id"]
+
+        # Create dated and weekly entries.
+        dated = self.teacher.call("/api/teacher/schedule", {
+            "student": self.alice, "board": self.board, "starts_at": starts_at,
+            "duration_minutes": 60, "topic": "  Квадратные уравнения  ", "note": "  Личная заметка учителя  ",
+        })
+        self.assertEqual(dated["student"], self.alice)
+        self.assertEqual(dated["student_name"], "Alice")
+        self.assertEqual(dated["board"], self.board)
+        self.assertEqual(dated["board_title"], "Урок 1")
+        self.assertEqual(dated["starts_at"], starts_at)
+        self.assertEqual(dated["occurs_at"], starts_at)
+        self.assertIsNone(dated["weekday"])
+        self.assertIsNone(dated["time"])
+        self.assertEqual(dated["duration_minutes"], 60)
+        self.assertEqual(dated["topic"], "Квадратные уравнения")
+        self.assertEqual(dated["note"], "Личная заметка учителя")
+        self.assertIsNone(dated["lesson"])
+
+        weekly = self.teacher.call("/api/teacher/schedule", {
+            "student": bob, "board": None, "weekday": 2, "time": "18:00",
+            "duration_minutes": 90, "topic": "Геометрия", "note": "Проверить задачи",
+        })
+        self.assertEqual((weekly["weekday"], weekly["time"], weekly["starts_at"]), (2, "18:00", None))
+        self.assertEqual(len(self.teacher.call("/api/teacher/schedule")["entries"]), 2)
+
+        # Update dated entry -> weekly and change fields.
+        updated = self.teacher.call("/api/teacher/schedule/" + dated["id"], {
+            "student": self.alice, "board": self.board, "weekday": 4, "time": "17:15",
+            "duration_minutes": 45, "topic": "Логарифмы", "note": "Секрет учителя",
+        })
+        self.assertEqual((updated["id"], updated["weekday"], updated["time"], updated["starts_at"]),
+                         (dated["id"], 4, "17:15", None))
+        self.assertEqual((updated["duration_minutes"], updated["topic"], updated["note"]),
+                         (45, "Логарифмы", "Секрет учителя"))
+
+        # Validation failures.
+        archived_id, _ = self.register("archived_user")
+        self.teacher.call(f"/api/students/{archived_id}/archive", {})
+        bad_payloads = [
+            {"student": "not-uuid", "starts_at": starts_at, "duration_minutes": 60},
+            {"student": identity(), "starts_at": starts_at, "duration_minutes": 60},
+            {"student": archived_id, "starts_at": starts_at, "duration_minutes": 60},
+            {"student": self.alice, "board": bob_board, "starts_at": starts_at, "duration_minutes": 60},
+            {"student": self.alice, "board": unassigned_board, "starts_at": starts_at, "duration_minutes": 60},
+            {"student": self.alice, "board": child_lesson, "starts_at": starts_at, "duration_minutes": 60},
+            {"student": self.alice, "starts_at": starts_at, "weekday": 1, "time": "10:00", "duration_minutes": 60},
+            {"student": self.alice, "duration_minutes": 60},
+            {"student": self.alice, "starts_at": 0, "duration_minutes": 60},
+            {"student": self.alice, "starts_at": True, "duration_minutes": 60},
+            {"student": self.alice, "weekday": 0, "time": "10:00", "duration_minutes": 60},
+            {"student": self.alice, "weekday": 8, "time": "10:00", "duration_minutes": 60},
+            {"student": self.alice, "weekday": 1, "time": "25:00", "duration_minutes": 60},
+            {"student": self.alice, "weekday": 1, "time": "9:00", "duration_minutes": 60},
+            {"student": self.alice, "starts_at": starts_at, "duration_minutes": 0},
+            {"student": self.alice, "starts_at": starts_at, "duration_minutes": 481},
+            {"student": self.alice, "starts_at": starts_at, "duration_minutes": True},
+            {"student": self.alice, "starts_at": starts_at, "duration_minutes": 60, "topic": "a" * 101},
+            {"student": self.alice, "starts_at": starts_at, "duration_minutes": 60, "note": "a" * 2001},
+        ]
+        for bad in bad_payloads:
+            self.assert_http(400, lambda: self.teacher.call("/api/teacher/schedule", bad))
+
+        # Access control: anonymous, student, guest, and teacher with student role / bearer headers.
+        invite = self.teacher.call(self.path + "/sync")["invite"]
+        guest = Client(self.base, invite)
+        anonymous = Client(self.base)
+        entry_id = dated["id"]
+        for client in (anonymous, self.student, bob_client, guest):
+            self.assert_http(401, lambda: client.call("/api/teacher/schedule"))
+            # Even with non-JSON / empty body, auth runs before input parsing -> 401!
+            for route in (
+                "/api/teacher/schedule",
+                f"/api/teacher/schedule/{entry_id}",
+                f"/api/teacher/schedule/{entry_id}/delete",
+                f"/api/teacher/schedule/{entry_id}/start",
+            ):
+                self.assert_http(401, lambda: client.http.open(Request(self.base + route, b"not-json", method="POST")))
+
+        # Teacher session with X-Desk-Role: student or Authorization: Bearer -> 403 before body parsing.
+        for extra in ({"X-Desk-Role": "student"}, {"Authorization": "Bearer " + invite}):
+            self.assert_http(403, lambda: self.teacher.http.open(Request(self.base + "/api/teacher/schedule", headers=extra)))
+            self.assert_http(403, lambda: self.teacher.http.open(Request(
+                self.base + f"/api/teacher/schedule/{entry_id}/delete", b"not-json", headers=extra, method="POST",
+            )))
+
+        # Private teacher notes must not leak to student portal or student cabinet.
+        for student_path in ("/api/student", "/api/student/cabinet?section=today", "/api/student/cabinet?section=boards"):
+            payload = self.student.call(student_path)
+            self.assertNotIn("Секрет учителя", json.dumps(payload, ensure_ascii=False))
+            self.assertNotIn("schedule", payload)
+
+        # Delete entry.
+        self.assertEqual(self.teacher.call(f"/api/teacher/schedule/{entry_id}/delete", {}), {})
+        self.assert_http(404, lambda: self.teacher.call(f"/api/teacher/schedule/{entry_id}/delete", {}))
+        self.assertEqual([e["id"] for e in self.teacher.call("/api/teacher/schedule")["entries"]], [weekly["id"]])
+
+    def test_schedule_recurrence_ordering_launch_reassignment_and_delete_preserves_lessons(self):
+        from datetime import datetime, timedelta, timezone
+        msk = timezone(timedelta(hours=3))
+        # Thursday 2026-12-17 10:00 MSK
+        fixed_now = int(datetime(2026, 12, 17, 10, 0, tzinfo=msk).timestamp())
+        yesterday_ts = int(datetime(2026, 12, 16, 23, 59, tzinfo=msk).timestamp())
+        today_1500 = int(datetime(2026, 12, 17, 15, 0, tzinfo=msk).timestamp())
+        friday_1000 = int(datetime(2026, 12, 18, 10, 0, tzinfo=msk).timestamp())
+        thu_0900 = int(datetime(2026, 12, 17, 9, 0, tzinfo=msk).timestamp())
+        fri_1400 = int(datetime(2026, 12, 18, 14, 0, tzinfo=msk).timestamp())
+
+        bob, _ = self.register("bob")
+        clara, _ = self.register("clara")  # Has NO board assigned yet.
+
+        past_entry = self.teacher.call("/api/teacher/schedule", {
+            "student": self.alice, "board": self.board, "starts_at": yesterday_ts,
+            "duration_minutes": 60, "topic": "Вчерашний",
+        })
+        today_entry = self.teacher.call("/api/teacher/schedule", {
+            "student": self.alice, "board": self.board, "starts_at": today_1500,
+            "duration_minutes": 60, "topic": "Сегодня днём",
+        })
+        weekly_thu = self.teacher.call("/api/teacher/schedule", {
+            "student": bob, "board": None, "weekday": 4, "time": "09:00",
+            "duration_minutes": 60, "topic": "Четверг утро",
+        })
+        weekly_fri = self.teacher.call("/api/teacher/schedule", {
+            "student": clara, "board": None, "weekday": 5, "time": "14:00",
+            "duration_minutes": 45, "topic": "Пятница с нуля",
+        })
+        dated_fri = self.teacher.call("/api/teacher/schedule", {
+            "student": self.alice, "board": None, "starts_at": friday_1000,
+            "duration_minutes": 60, "topic": "Пятница утро",
+        })
+
+        with patch("desk.cabinet.time.time", return_value=fixed_now):
+            today = self.teacher.call("/api/students/cabinet?section=today")
+            self.assertEqual(
+                [(item["id"], item["occurs_at"], item["lesson"]) for item in today["schedule"]],
+                [
+                    (weekly_thu["id"], thu_0900, None),
+                    (today_entry["id"], today_1500, None),
+                    (dated_fri["id"], friday_1000, None),
+                    (weekly_fri["id"], fri_1400, None),
+                ],
+            )
+            self.assertNotIn(past_entry["id"], [item["id"] for item in today["schedule"]])
+            # Person filter by UUID and by name substring.
+            filtered_uuid = self.teacher.call("/api/students/cabinet?section=today&person=" + clara)
+            self.assertEqual([item["id"] for item in filtered_uuid["schedule"]], [weekly_fri["id"]])
+            self.assertEqual([s["id"] for s in filtered_uuid["students"]], [clara])
+            filtered_name = self.teacher.call("/api/students/cabinet?section=today&person=ali")
+            self.assertEqual([item["id"] for item in filtered_name["schedule"]], [today_entry["id"], dated_fri["id"]])
+            self.assertEqual([s["id"] for s in filtered_name["students"]], [self.alice])
+
+            # Invalid occurs_at rejected with 400.
+            self.assert_http(400, lambda: self.teacher.call(f"/api/teacher/schedule/{today_entry['id']}/start", {"occurs_at": friday_1000}))
+            self.assert_http(400, lambda: self.teacher.call(f"/api/teacher/schedule/{weekly_thu['id']}/start", {"occurs_at": thu_0900 + 60}))
+            self.assert_http(400, lambda: self.teacher.call(f"/api/teacher/schedule/{weekly_thu['id']}/start", {"occurs_at": fri_1400}))
+
+            # One-click launch on explicit board -> creates dated lesson, repeated launch reopens SAME lesson!
+            started1 = self.teacher.call(f"/api/teacher/schedule/{today_entry['id']}/start", {"occurs_at": today_1500})
+            started2 = self.teacher.call(f"/api/teacher/schedule/{today_entry['id']}/start", {"occurs_at": today_1500})
+            self.assertEqual(started1["id"], started2["id"])
+            lesson_id = started1["id"]
+            board_lessons = self.teacher.call(self.path + "/lessons")["lessons"]
+            self.assertEqual([l["id"] for l in board_lessons if l["id"] != self.board], [lesson_id])
+            self.assertEqual(board_lessons[0]["title"], "Сегодня днём")
+            self.assertEqual(board_lessons[0]["day"], "2026-12-17")
+            today_after = self.teacher.call("/api/students/cabinet?section=today")
+            self.assertEqual(next(i["lesson"] for i in today_after["schedule"] if i["id"] == today_entry["id"]), lesson_id)
+
+            # One-click launch for student with NO board atomically creates & assigns a root board + dated lesson!
+            clara_lesson = self.teacher.call(f"/api/teacher/schedule/{weekly_fri['id']}/start", {"occurs_at": fri_1400})["id"]
+            clara_boards = self.teacher.call(f"/api/students/{clara}/homework-boards")["boards"]
+            self.assertEqual(len(clara_boards), 1)
+            self.assertEqual(clara_boards[0]["title"], "Clara")
+            clara_sync = self.teacher.call(f"/api/boards/{clara_lesson}/sync")
+            self.assertEqual(clara_sync["root"], clara_boards[0]["id"])
+            self.assertEqual(clara_sync["title"], "Пятница с нуля")
+
+            # Deleting schedule entry preserves the created lesson board.
+            self.teacher.call(f"/api/teacher/schedule/{today_entry['id']}/delete", {})
+            self.assertEqual(self.teacher.call(f"/api/boards/{lesson_id}/sync")["title"], "Сегодня днём")
+
+            # Reassignment rejection: entry pinned to self.board fails with 409 after board reassigned to bob.
+            pinned = self.teacher.call("/api/teacher/schedule", {
+                "student": self.alice, "board": self.board, "starts_at": friday_1000,
+                "duration_minutes": 60, "topic": "Привязанный",
+            })
+            self.teacher.call(self.path + "/assignment", {"student": bob})
+            self.assert_http(409, lambda: self.teacher.call(f"/api/teacher/schedule/{pinned['id']}/start", {"occurs_at": friday_1000}))
+
+            # Reassignment rejection on already-started occurrence too!
+            self.teacher.call(f"/api/boards/{clara_boards[0]['id']}/assignment", {"student": None})
+            self.assert_http(409, lambda: self.teacher.call(f"/api/teacher/schedule/{weekly_fri['id']}/start", {"occurs_at": fri_1400}))
+
+            # Archived student rejection on start.
+            self.teacher.call(f"/api/students/{bob}/archive", {})
+            self.assert_http(409, lambda: self.teacher.call(f"/api/teacher/schedule/{weekly_thu['id']}/start", {"occurs_at": thu_0900}))
+
+    def test_cabinet_topic_progress_in_today_and_roster_payloads(self):
+        bob, _ = self.register("bob")
+        clara, _ = self.register("clara")
+        dina, _ = self.register("dina")
+
+        # Alice: 1 done, 1 current, 1 next.
+        self.teacher.call(f"/api/students/{self.alice}/plan", {
+            "revision": 0,
+            "topics": [
+                {"id": identity(), "title": "Дроби", "description": "", "status": "done"},
+                {"id": identity(), "title": "Уравнения", "description": "", "status": "current"},
+                {"id": identity(), "title": "Функции", "description": "", "status": "next"},
+            ],
+        })
+        # Bob: completed plan (2 of 2 done, no current).
+        self.teacher.call(f"/api/students/{bob}/plan", {
+            "revision": 0,
+            "topics": [
+                {"id": identity(), "title": "Векторы", "description": "", "status": "done"},
+                {"id": identity(), "title": "Матрицы", "description": "", "status": "done"},
+            ],
+        })
+        # Clara: saved empty plan (topics=[]).
+        saved_clara = self.teacher.call(f"/api/students/{clara}/plan", {
+            "revision": 0,
+            "topics": [{"id": identity(), "title": "Временная", "description": "", "status": "current"}],
+        })
+        self.teacher.call(f"/api/students/{clara}/plan", {"revision": saved_clara["revision"], "topics": []})
+        # Dina: no study_plans row at all, and unscheduled!
+
+        expected = {
+            self.alice: {"done": 1, "total": 3, "current_title": "Уравнения"},
+            bob: {"done": 2, "total": 2, "current_title": None},
+            clara: None,
+            dina: None,
+        }
+        today = self.teacher.call("/api/students/cabinet?section=today")
+        roster = self.teacher.call("/api/students/cabinet?section=students")
+        self.assertEqual({s["id"]: s["progress"] for s in today["students"]}, expected)
+        self.assertEqual({s["id"]: s["progress"] for s in roster["items"]}, expected)
+        self.assertFalse(today["students_more"])
+        self.assertFalse(roster["more"])
+
+        # Student cabinet today payload remains unchanged (no teacher schedule/students keys).
+        student_today = self.student.call("/api/student/cabinet?section=today")
+        self.assertEqual(set(student_today), {"recent", "homework", "overdue", "resets", "student", "channels"})
+
+        # Pagination on today["students"] and roster with >24 students.
+        for i in range(25):
+            self.teacher.call("/api/students", {"name": f"Ученик {i:02d}", "username": f"std{i:02d}"})
+        today_p1 = self.teacher.call("/api/students/cabinet?section=today&page=1")
+        today_p2 = self.teacher.call("/api/students/cabinet?section=today&page=2")
+        self.assertEqual(len(today_p1["students"]), 24)
+        self.assertTrue(today_p1["students_more"])
+        self.assertEqual(len(today_p2["students"]), 5)
+        self.assertFalse(today_p2["students_more"])
 
 
 if __name__ == "__main__":

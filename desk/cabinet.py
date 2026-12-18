@@ -1,12 +1,14 @@
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs
 
 from .homework_files import homework_status
 from .learning import profile
-from .plan import read_plan
+from .plan import plan_progress, read_plan
 from .protocol import is_uuid, require, text_field
 
 PAGE_SIZE = 24
+MOSCOW_TZ = timezone(timedelta(hours=3))
 
 BOARDS = """
     SELECT b.id,b.title,b.updated,a.student,s.name AS student_name,
@@ -46,6 +48,70 @@ STUDENTS = """
     LEFT JOIN password_reset_requests r ON r.student=s.id
     WHERE s.archived=0
 """
+SCHEDULE = """
+    SELECT e.id,e.student,s.name AS student_name,e.board,
+           CASE WHEN a.student=e.student THEN b.title ELSE NULL END AS board_title,
+           e.starts_at,e.weekday,e.time_hm AS time,e.duration_minutes,
+           e.topic,e.note
+    FROM schedule_entries e
+    JOIN students s ON s.id=e.student
+    LEFT JOIN boards b ON b.id=e.board
+    LEFT JOIN board_students a ON a.board=e.board
+    WHERE s.archived=0
+"""
+
+
+def moscow_midnight(now=None):
+    moment = int(time.time()) if now is None else int(now)
+    current = datetime.fromtimestamp(moment, MOSCOW_TZ)
+    return current.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def next_weekly_occurrence(weekday, time_hm, midnight):
+    hour, minute = (int(part) for part in time_hm.split(":"))
+    days_ahead = (weekday - midnight.isoweekday()) % 7
+    target = midnight.date() + timedelta(days=days_ahead)
+    return int(datetime(target.year, target.month, target.day, hour, minute, tzinfo=MOSCOW_TZ).timestamp())
+
+
+def schedule_occurrences(db, now=None, conditions=(), include_past_dated=False):
+    midnight = moscow_midnight(now)
+    midnight_ts = int(midnight.timestamp())
+    parts, params = [], []
+    for clause, value in conditions:
+        parts.append(clause)
+        params.append(value)
+    if not include_past_dated:
+        parts.append("(starts_at IS NULL OR starts_at>=?)")
+        params.append(midnight_ts)
+    where = " WHERE " + " AND ".join(parts) if parts else ""
+    rows = [dict(row) for row in db.execute(f"SELECT * FROM ({SCHEDULE}){where}", params)]
+    if not rows:
+        return []
+    for item in rows:
+        if item["starts_at"] is not None:
+            item["occurs_at"] = item["starts_at"]
+        else:
+            item["occurs_at"] = next_weekly_occurrence(item["weekday"], item["time"], midnight)
+    placeholders = ",".join("?" * len(rows))
+    links = {
+        (row["entry"], row["occurs_at"]): row["lesson"]
+        for row in db.execute(
+            f"SELECT entry,occurs_at,lesson FROM schedule_lessons WHERE entry IN ({placeholders})",
+            [item["id"] for item in rows],
+        )
+    }
+    for item in rows:
+        item["lesson"] = links.get((item["id"], item["occurs_at"]))
+    rows.sort(key=lambda item: (item["occurs_at"], item["id"]))
+    return rows
+
+
+def _with_plan_progress(db, items):
+    progress = plan_progress(db, [item["id"] for item in items])
+    for item in items:
+        item["progress"] = progress.get(item["id"])
+    return items
 
 
 def _with_homework_status(items):
@@ -93,12 +159,24 @@ def cabinet_data(db, query, student):
     homework_scope = owned + ([("assigned=?", 1)] if student else [])
     upcoming = owned + [("assigned=?", 1), ("archived=?", 0), ("completed=?", 0)]
     if section == "today":
-        return {
+        result = {
             "recent": next(iter(select(BOARDS, owned, "updated DESC,id", 1)), None),
             "homework": _with_homework_status(select(HOMEWORK, upcoming + [("due>=?", now)], "due,id", 3)),
             "overdue": _with_homework_status(select(HOMEWORK, upcoming + [("due<?", now)], "due DESC,id", 3)),
             "resets": select(STUDENTS, [("(password_reset IS NOT NULL)=?", 1)], "name,id", 5) if teacher else [],
         }
+        if teacher:
+            student_conditions = []
+            if scope:
+                if is_uuid(scope):
+                    student_conditions = [("id=?", scope)]
+                else:
+                    student_conditions = [("instr(search_key(name),?)>0", scope.strip().casefold())]
+            student_rows = select(STUDENTS, student_conditions, "search_key(name),id", offset=(int(page) - 1) * PAGE_SIZE)
+            result["schedule"] = schedule_occurrences(db, now=now, conditions=owned)
+            result["students"] = _with_plan_progress(db, student_rows[:PAGE_SIZE])
+            result["students_more"] = len(student_rows) > PAGE_SIZE
+        return result
     if section == "plan":
         require(is_uuid(scope))
         return {"plan": read_plan(db, scope)}
@@ -134,4 +212,6 @@ def cabinet_data(db, query, student):
     page_items = items[:PAGE_SIZE]
     if section == "homework":
         _with_homework_status(page_items)
+    elif section == "students":
+        _with_plan_progress(db, page_items)
     return {"items": page_items, "more": len(items) > PAGE_SIZE}

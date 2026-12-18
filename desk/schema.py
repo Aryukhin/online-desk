@@ -1,4 +1,4 @@
-DATABASE_VERSION = 11
+DATABASE_VERSION = 12
 
 SCHOOL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -199,5 +199,32 @@ MIGRATIONS = {
                 )
               )
         );
+    """,
+    12: """
+        CREATE TABLE schedule_entries (
+            id TEXT PRIMARY KEY,
+            student TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+            board TEXT REFERENCES boards(id) ON DELETE SET NULL,
+            starts_at INTEGER,
+            weekday INTEGER,
+            time_hm TEXT,
+            duration_minutes INTEGER NOT NULL,
+            topic TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            created INTEGER NOT NULL,
+            updated INTEGER NOT NULL,
+            CHECK (
+                (starts_at IS NOT NULL AND weekday IS NULL AND time_hm IS NULL)
+                OR (starts_at IS NULL AND weekday IS NOT NULL AND weekday BETWEEN 1 AND 7 AND time_hm IS NOT NULL)
+            )
+        );
+        CREATE INDEX schedule_entries_student ON schedule_entries(student);
+        CREATE TABLE schedule_lessons (
+            entry TEXT NOT NULL REFERENCES schedule_entries(id) ON DELETE CASCADE,
+            occurs_at INTEGER NOT NULL,
+            lesson TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+            PRIMARY KEY (entry, occurs_at)
+        );
+        CREATE INDEX schedule_lessons_lesson ON schedule_lessons(lesson);
     """,
 }

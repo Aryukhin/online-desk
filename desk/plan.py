@@ -13,6 +13,31 @@ def read_plan(db, student):
     return {"revision": row["revision"], "topics": json.loads(row["topics"])}
 
 
+def summarize_plan(topics):
+    if not topics:
+        return None
+    done = sum(1 for item in topics if item.get("status") == "done")
+    current = next((item["title"] for item in topics if item.get("status") == "current"), None)
+    return {"done": done, "total": len(topics), "current_title": current}
+
+
+def plan_progress(db, student_ids):
+    ids = list(dict.fromkeys(student_ids))
+    if not ids:
+        return {}
+    placeholders = ",".join("?" * len(ids))
+    rows = db.execute(
+        f"SELECT student, topics FROM study_plans WHERE student IN ({placeholders})",
+        ids,
+    )
+    result = {}
+    for row in rows:
+        summary = summarize_plan(json.loads(row["topics"]))
+        if summary is not None:
+            result[row["student"]] = summary
+    return result
+
+
 def validate_plan(data):
     revision, topics = data.get("revision"), data.get("topics")
     require(type(revision) is int and revision >= 0)
